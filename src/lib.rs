@@ -1,0 +1,14 @@
+//! switchboard — unified local LLM gateway.
+//!
+//! Library surface shared by the `switchboard` binary and the integration tests.
+
+pub mod config;
+pub mod eventlog;
+pub mod flush;
+pub mod lineage;
+pub mod proxy;
+pub mod state;
+pub mod stats;
+pub mod tee;
+pub mod usage;
+pub mod warmer;

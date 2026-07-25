@@ -1,0 +1,602 @@
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use thiserror::Error;
+use url::Url;
+
+/// Runtime configuration, validated and normalized from the on-disk TOML.
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub listen: SocketAddr,
+    pub routes: BTreeMap<String, Route>,
+    pub rules: Vec<Rule>,
+    pub warming: WarmingCfg,
+    pub logs: LogsCfg,
+}
+
+#[derive(Debug, Clone)]
+pub struct Route {
+    /// Base URL (scheme validated) with any trailing slash stripped, so that
+    /// `format!("{base_url}{path}{query}")` yields a well-formed upstream URL.
+    /// Stored as a String rather than a `url::Url` because `Url` cannot represent
+    /// a root base without a trailing '/', which would double the separator.
+    pub base_url: String,
+    /// Whether to warm this route's main-lineage cache. Only meaningful for Anthropic.
+    pub warm: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Rule {
+    pub pattern: Glob,
+    pub route: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct WarmingCfg {
+    pub enabled: bool,
+    pub idle_threshold_sec: f64,
+    pub warm_interval_sec: f64,
+    /// `None` means unlimited ("auto"); `Some(n)` caps warms per idle episode.
+    pub max_cycles: Option<u32>,
+    pub subagent_active_window_sec: f64,
+    pub poll_interval_sec: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct LogsCfg {
+    pub dir: PathBuf,
+    pub summary_flush_interval_sec: f64,
+    pub session_idle_timeout_sec: f64,
+}
+
+/// A minimal glob supporting only `*` (matches any run of characters, including empty).
+/// No `?`, no character classes — model names never need them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Glob(String);
+
+impl Glob {
+    pub fn new(pattern: impl Into<String>) -> Glob {
+        Glob(pattern.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_catch_all(&self) -> bool {
+        self.0 == "*"
+    }
+
+    /// Match `text` against this pattern. Classic two-pointer wildcard match.
+    pub fn matches(&self, text: &str) -> bool {
+        glob_match(self.0.as_bytes(), text.as_bytes())
+    }
+}
+
+fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
+    let (mut p, mut t) = (0usize, 0usize);
+    // Backtrack anchors: where the last `*` was, and the text position to resume from.
+    let (mut star, mut resume) = (usize::MAX, 0usize);
+    while t < text.len() {
+        if p < pattern.len() && pattern[p] == b'*' {
+            star = p;
+            resume = t;
+            p += 1;
+        } else if p < pattern.len() && pattern[p] == text[t] {
+            p += 1;
+            t += 1;
+        } else if star != usize::MAX {
+            // Mismatch under a `*`: absorb one more text byte into the star.
+            p = star + 1;
+            resume += 1;
+            t = resume;
+        } else {
+            return false;
+        }
+    }
+    // Trailing `*`s in the pattern match empty.
+    while p < pattern.len() && pattern[p] == b'*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+impl Config {
+    /// Select the route for a model name. Total: the terminal `*` rule (enforced at load)
+    /// guarantees a match. Returns the route name and its config.
+    pub fn pick_route(&self, model: &str) -> (&str, &Route) {
+        for rule in &self.rules {
+            if rule.pattern.matches(model) {
+                // route existence validated at load, so this lookup cannot miss.
+                let route = &self.routes[&rule.route];
+                return (rule.route.as_str(), route);
+            }
+        }
+        // Unreachable given the terminal-rule invariant, but fail loud rather than panic-index.
+        unreachable!("config has no terminal '*' rule; load() must reject that");
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("config file not found: {0}")]
+    NotFound(PathBuf),
+    #[error("failed to read config {path}: {source}")]
+    Read {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("failed to parse config {path}: {source}")]
+    Parse {
+        path: PathBuf,
+        source: toml::de::Error,
+    },
+    #[error("invalid config {path}:\n  - {}", .errors.join("\n  - "))]
+    Invalid { path: PathBuf, errors: Vec<String> },
+}
+
+/// The default config path: ~/.switchboard/config.toml.
+pub fn default_config_path() -> PathBuf {
+    home_dir().join(".switchboard").join("config.toml")
+}
+
+/// A commented sample config, printed when no config file exists.
+pub const SAMPLE_CONFIG: &str = r#"# ~/.switchboard/config.toml
+listen = "127.0.0.1:4141"        # loopback only
+
+[routes.anthropic]
+base_url = "https://api.anthropic.com"
+warm = true                       # cache warming (Anthropic only)
+
+[routes.nim]
+base_url = "http://localhost:3000"  # warm defaults to false
+
+# Ordered, first match wins. The final rule MUST be "*".
+[[rules]]
+model = "claude-*"
+route = "anthropic"
+
+[[rules]]
+model = "*"
+route = "nim"
+
+[warming]
+enabled = true
+idle_threshold_sec = 270
+warm_interval_sec = 270
+max_cycles = 4                    # or "auto" for unlimited
+subagent_active_window_sec = 540
+poll_interval_sec = 5
+
+[logs]
+dir = "~/.switchboard/logs"
+summary_flush_interval_sec = 15
+session_idle_timeout_sec = 1800
+"#;
+
+/// Load and validate the config at `path`. Fails fast, aggregating every validation error.
+pub fn load(path: &Path) -> Result<Config, ConfigError> {
+    if !path.exists() {
+        return Err(ConfigError::NotFound(path.to_path_buf()));
+    }
+    let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let raw: RawConfig = toml::from_str(&text).map_err(|source| ConfigError::Parse {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    raw.finalize().map_err(|errors| ConfigError::Invalid {
+        path: path.to_path_buf(),
+        errors,
+    })
+}
+
+// ---- Raw (on-disk) shapes ---------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct RawConfig {
+    #[serde(default = "default_listen")]
+    listen: String,
+    #[serde(default)]
+    routes: BTreeMap<String, RawRoute>,
+    #[serde(default)]
+    rules: Vec<RawRule>,
+    #[serde(default)]
+    warming: RawWarming,
+    #[serde(default)]
+    logs: RawLogs,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawRoute {
+    base_url: String,
+    #[serde(default)]
+    warm: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawRule {
+    model: String,
+    route: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct RawWarming {
+    enabled: bool,
+    idle_threshold_sec: f64,
+    warm_interval_sec: f64,
+    max_cycles: MaxCycles,
+    subagent_active_window_sec: f64,
+    poll_interval_sec: f64,
+}
+
+impl Default for RawWarming {
+    fn default() -> Self {
+        RawWarming {
+            enabled: true,
+            idle_threshold_sec: 270.0,
+            warm_interval_sec: 270.0,
+            max_cycles: MaxCycles::Count(4),
+            subagent_active_window_sec: 540.0,
+            poll_interval_sec: 5.0,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct RawLogs {
+    dir: String,
+    summary_flush_interval_sec: f64,
+    session_idle_timeout_sec: f64,
+}
+
+impl Default for RawLogs {
+    fn default() -> Self {
+        RawLogs {
+            dir: "~/.switchboard/logs".to_string(),
+            summary_flush_interval_sec: 15.0,
+            session_idle_timeout_sec: 1800.0,
+        }
+    }
+}
+
+/// `max_cycles` is either an integer cap or the string "auto" (unlimited).
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum MaxCycles {
+    Count(u32),
+    Word(String),
+}
+
+impl MaxCycles {
+    /// Returns Ok(None) for "auto", Ok(Some(n)) for a count, Err for a bad string.
+    fn resolve(&self) -> Result<Option<u32>, String> {
+        match self {
+            MaxCycles::Count(n) => Ok(Some(*n)),
+            MaxCycles::Word(w) if w == "auto" => Ok(None),
+            MaxCycles::Word(w) => Err(format!(
+                "warming.max_cycles must be an integer or \"auto\", got \"{w}\""
+            )),
+        }
+    }
+}
+
+fn default_listen() -> String {
+    "127.0.0.1:4141".to_string()
+}
+
+impl RawConfig {
+    fn finalize(self) -> Result<Config, Vec<String>> {
+        let mut errors: Vec<String> = Vec::new();
+
+        // listen: must parse and be loopback (this proxy forwards bearer credentials).
+        let listen = match self.listen.parse::<SocketAddr>() {
+            Ok(addr) if addr.ip().is_loopback() => Some(addr),
+            Ok(addr) => {
+                errors.push(format!(
+                    "listen must be a loopback address, got {addr} (switchboard forwards credentials; refusing non-loopback bind)"
+                ));
+                None
+            }
+            Err(e) => {
+                errors.push(format!("listen is not a valid socket address: {e}"));
+                None
+            }
+        };
+
+        // routes: at least one, each with a valid http(s) base_url.
+        if self.routes.is_empty() {
+            errors.push("no [routes.*] defined".to_string());
+        }
+        let mut routes: BTreeMap<String, Route> = BTreeMap::new();
+        for (name, raw) in &self.routes {
+            match Url::parse(&raw.base_url) {
+                Ok(url) if matches!(url.scheme(), "http" | "https") => {
+                    routes.insert(
+                        name.clone(),
+                        Route {
+                            base_url: raw.base_url.trim_end_matches('/').to_string(),
+                            warm: raw.warm,
+                        },
+                    );
+                }
+                Ok(url) => errors.push(format!(
+                    "route \"{name}\": base_url scheme must be http or https, got \"{}\"",
+                    url.scheme()
+                )),
+                Err(e) => errors.push(format!("route \"{name}\": invalid base_url: {e}")),
+            }
+        }
+
+        // rules: non-empty, every route reference resolves, and the LAST rule is "*"
+        // (guarantees totality and forbids dead rules after a catch-all).
+        if self.rules.is_empty() {
+            errors.push("no [[rules]] defined; at least a terminal '*' rule is required".to_string());
+        } else {
+            for (i, rule) in self.rules.iter().enumerate() {
+                if !self.routes.contains_key(&rule.route) {
+                    errors.push(format!(
+                        "rule #{}: references unknown route \"{}\"",
+                        i + 1,
+                        rule.route
+                    ));
+                }
+            }
+            let last = &self.rules[self.rules.len() - 1];
+            if last.model != "*" {
+                errors.push(format!(
+                    "the final rule must be a catch-all (model = \"*\"), got model = \"{}\"",
+                    last.model
+                ));
+            }
+            // Any "*" before the last rule makes the rest dead code.
+            for (i, rule) in self.rules.iter().enumerate() {
+                if rule.model == "*" && i != self.rules.len() - 1 {
+                    errors.push(format!(
+                        "rule #{}: catch-all '*' is not last; rules after it are unreachable",
+                        i + 1
+                    ));
+                }
+            }
+        }
+        let rules: Vec<Rule> = self
+            .rules
+            .iter()
+            .map(|r| Rule {
+                pattern: Glob::new(r.model.clone()),
+                route: r.route.clone(),
+            })
+            .collect();
+
+        // warming
+        let max_cycles = match self.warming.max_cycles.resolve() {
+            Ok(v) => Some(v),
+            Err(e) => {
+                errors.push(e);
+                None
+            }
+        };
+        let warming = WarmingCfg {
+            enabled: self.warming.enabled,
+            idle_threshold_sec: self.warming.idle_threshold_sec,
+            warm_interval_sec: self.warming.warm_interval_sec,
+            max_cycles: max_cycles.flatten(),
+            subagent_active_window_sec: self.warming.subagent_active_window_sec,
+            poll_interval_sec: self.warming.poll_interval_sec,
+        };
+
+        let logs = LogsCfg {
+            dir: expand_tilde(&self.logs.dir),
+            summary_flush_interval_sec: self.logs.summary_flush_interval_sec,
+            session_idle_timeout_sec: self.logs.session_idle_timeout_sec,
+        };
+
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+
+        Ok(Config {
+            listen: listen.expect("listen validated above"),
+            routes,
+            rules,
+            warming,
+            logs,
+        })
+    }
+}
+
+fn expand_tilde(s: &str) -> PathBuf {
+    if s == "~" {
+        return home_dir();
+    }
+    if let Some(rest) = s.strip_prefix("~/") {
+        return home_dir().join(rest);
+    }
+    PathBuf::from(s)
+}
+
+fn home_dir() -> PathBuf {
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_cfg(text: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, text).unwrap();
+        (dir, path)
+    }
+
+    const VALID: &str = r#"
+        listen = "127.0.0.1:4141"
+        [routes.anthropic]
+        base_url = "https://api.anthropic.com/"
+        warm = true
+        [routes.nim]
+        base_url = "http://localhost:3000"
+        [[rules]]
+        model = "claude-*"
+        route = "anthropic"
+        [[rules]]
+        model = "*"
+        route = "nim"
+    "#;
+
+    #[test]
+    fn loads_valid_config_with_defaults() {
+        let (_d, path) = write_cfg(VALID);
+        let cfg = load(&path).unwrap();
+        assert_eq!(cfg.listen.to_string(), "127.0.0.1:4141");
+        // trailing slash normalized away
+        assert_eq!(cfg.routes["anthropic"].base_url.as_str(), "https://api.anthropic.com");
+        assert!(cfg.routes["anthropic"].warm);
+        assert!(!cfg.routes["nim"].warm);
+        // warming defaults applied
+        assert_eq!(cfg.warming.idle_threshold_sec, 270.0);
+        assert_eq!(cfg.warming.max_cycles, Some(4));
+        assert!(cfg.warming.enabled);
+        // logs defaults + tilde expansion
+        assert!(cfg.logs.dir.to_string_lossy().contains(".switchboard/logs"));
+        assert!(!cfg.logs.dir.to_string_lossy().starts_with('~'));
+    }
+
+    #[test]
+    fn routing_first_match_wins() {
+        let (_d, path) = write_cfg(VALID);
+        let cfg = load(&path).unwrap();
+        assert_eq!(cfg.pick_route("claude-sonnet-5").0, "anthropic");
+        assert_eq!(cfg.pick_route("gpt-5").0, "nim");
+        assert_eq!(cfg.pick_route("").0, "nim"); // catch-all matches empty model
+    }
+
+    #[test]
+    fn max_cycles_auto() {
+        let text = VALID.replace(
+            r#"model = "*"
+        route = "nim""#,
+            r#"model = "*"
+        route = "nim"
+
+        [warming]
+        max_cycles = "auto""#,
+        );
+        let (_d, path) = write_cfg(&text);
+        let cfg = load(&path).unwrap();
+        assert_eq!(cfg.warming.max_cycles, None);
+    }
+
+    #[test]
+    fn rejects_non_loopback_listen() {
+        let text = VALID.replace("127.0.0.1:4141", "0.0.0.0:4141");
+        let (_d, path) = write_cfg(&text);
+        let err = load(&path).unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid { .. }));
+        assert!(err.to_string().contains("loopback"));
+    }
+
+    #[test]
+    fn rejects_missing_terminal_rule() {
+        let text = r#"
+            [routes.anthropic]
+            base_url = "https://api.anthropic.com"
+            [[rules]]
+            model = "claude-*"
+            route = "anthropic"
+        "#;
+        let (_d, path) = write_cfg(text);
+        let err = load(&path).unwrap_err();
+        assert!(err.to_string().contains("catch-all"));
+    }
+
+    #[test]
+    fn rejects_catch_all_not_last() {
+        let text = r#"
+            [routes.a]
+            base_url = "https://api.anthropic.com"
+            [[rules]]
+            model = "*"
+            route = "a"
+            [[rules]]
+            model = "claude-*"
+            route = "a"
+        "#;
+        let (_d, path) = write_cfg(text);
+        let err = load(&path).unwrap_err();
+        assert!(err.to_string().contains("unreachable"));
+    }
+
+    #[test]
+    fn rejects_unknown_route_reference() {
+        let text = r#"
+            [routes.anthropic]
+            base_url = "https://api.anthropic.com"
+            [[rules]]
+            model = "*"
+            route = "ghost"
+        "#;
+        let (_d, path) = write_cfg(text);
+        let err = load(&path).unwrap_err();
+        assert!(err.to_string().contains("unknown route"));
+    }
+
+    #[test]
+    fn rejects_bad_base_url_scheme() {
+        let text = r#"
+            [routes.x]
+            base_url = "ftp://example.com"
+            [[rules]]
+            model = "*"
+            route = "x"
+        "#;
+        let (_d, path) = write_cfg(text);
+        let err = load(&path).unwrap_err();
+        assert!(err.to_string().contains("scheme"));
+    }
+
+    #[test]
+    fn rejects_bad_max_cycles_string() {
+        let text = format!("{VALID}\n[warming]\nmax_cycles = \"lots\"\n");
+        let (_d, path) = write_cfg(&text);
+        let err = load(&path).unwrap_err();
+        assert!(err.to_string().contains("max_cycles"));
+    }
+
+    #[test]
+    fn missing_file_is_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nope.toml");
+        assert!(matches!(load(&path).unwrap_err(), ConfigError::NotFound(_)));
+    }
+
+    #[test]
+    fn glob_edges() {
+        assert!(Glob::new("*").matches(""));
+        assert!(Glob::new("*").matches("anything"));
+        assert!(Glob::new("claude-*").matches("claude-sonnet-5"));
+        assert!(!Glob::new("claude-*").matches("gpt-4"));
+        assert!(Glob::new("*sonnet*").matches("claude-sonnet-5"));
+        assert!(Glob::new("*sonnet*").matches("sonnet"));
+        assert!(!Glob::new("*sonnet*").matches("claude-opus"));
+        assert!(Glob::new("gpt-4o").matches("gpt-4o"));
+        assert!(!Glob::new("gpt-4o").matches("gpt-4o-mini"));
+        assert!(Glob::new("a*b*c").matches("axxbyyc"));
+        assert!(!Glob::new("a*b*c").matches("axxbyy"));
+        assert!(Glob::new("claude-*-5").matches("claude-sonnet-5"));
+        assert!(!Glob::new("claude-*-5").matches("claude-sonnet-4"));
+    }
+
+    #[test]
+    fn sample_config_is_valid() {
+        let (_d, path) = write_cfg(SAMPLE_CONFIG);
+        load(&path).unwrap();
+    }
+}
