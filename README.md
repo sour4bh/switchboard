@@ -55,11 +55,14 @@ Crossing formats cannot preserve what the target format has no way to say:
 | Anthropic server tools (`web_search`, `code_execution`) | Executed provider-side; not expressible as an OpenAI function |
 | `thinking` block signatures | Anthropic-specific replay token |
 | `stop_sequences` → Responses API | No equivalent field |
+| Responses statefulness (`previous_response_id`, `store`, `truncation`) | Anthropic has no server-side response store |
+| Any other top-level field the target format doesn't define | The target provider `400`s on fields it doesn't know, so unmodeled fields are dropped rather than replayed. On a *same-format* round trip they are preserved exactly |
 | Provider auth/version headers (`x-api-key`, `anthropic-*`, `openai-*`) | Stripped so one provider's credential never reaches another; `authorization: Bearer` is kept as the cross-provider channel |
 
-A crossing request also needs a credential the *target* accepts. Until Phase C
-manages that, supply it via `authorization: Bearer` (or point at an upstream that
-doesn't require auth, like a local NIM proxy).
+A crossing request also needs a credential the *target* accepts: either mark the
+route `auth = "managed"` so switchboard injects one from its own account pool
+(see [Multiple subscriptions](#multiple-subscriptions)), or pass one yourself via
+`authorization: Bearer`.
 
 ## Build
 

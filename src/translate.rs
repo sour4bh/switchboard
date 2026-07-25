@@ -25,6 +25,12 @@ use crate::usage::Usage;
 pub fn request(ingress: WireFormat, route: &Route, body: &Value) -> (Value, &'static str) {
     let mut req = format::parse_request(ingress, body);
     req.model = route.map_model(&req.model).to_string();
+    // `passthrough` carries the source format's unmodeled top-level fields so a
+    // same-format round trip loses nothing. Crossing formats it must be dropped:
+    // the target provider rejects fields it does not know (Anthropic 400s on
+    // Codex's `store`/`previous_response_id`, OpenAI 400s on `container`), so
+    // replaying them would fail every crossing request outright.
+    req.passthrough.clear();
     (
         format::render_request(route.format, &req),
         route.format.endpoint_path(),
@@ -231,6 +237,40 @@ mod tests {
             &json!({"model": "claude-opus-5", "messages": []}),
         );
         assert_eq!(out["model"], "claude-opus-5");
+    }
+
+    #[test]
+    fn crossing_drops_fields_the_target_provider_would_reject() {
+        // Anthropic-only top-level fields must not reach an OpenAI upstream.
+        let (out, _) = request(
+            WireFormat::Anthropic,
+            &route(WireFormat::OpenaiChat, &[]),
+            &json!({
+                "model": "claude-sonnet-5", "max_tokens": 8,
+                "messages": [{"role": "user", "content": "hi"}],
+                "container": "ctr_x", "mcp_servers": [{"name": "m"}], "betas": ["x"],
+            }),
+        );
+        for leaked in ["container", "mcp_servers", "betas"] {
+            assert!(out.get(leaked).is_none(), "{leaked} reached OpenAI");
+        }
+        // The modeled fields still translate.
+        assert_eq!(out["messages"][0]["content"][0]["text"], "hi");
+
+        // And Codex's Responses statefulness must not reach Anthropic, which
+        // 400s on unknown body fields.
+        let (out, _) = request(
+            WireFormat::OpenaiResponses,
+            &route(WireFormat::Anthropic, &[]),
+            &json!({
+                "model": "gpt-5", "input": "hi",
+                "previous_response_id": "resp_1", "store": true, "truncation": "auto",
+            }),
+        );
+        for leaked in ["previous_response_id", "store", "truncation"] {
+            assert!(out.get(leaked).is_none(), "{leaked} reached Anthropic");
+        }
+        assert_eq!(out["messages"][0]["content"][0]["text"], "hi");
     }
 
     /// Drive a TranslatingBody over one upstream body and collect client bytes.

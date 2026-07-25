@@ -35,8 +35,9 @@ pub struct ChatRequest {
     /// session id switchboard observes on).
     pub metadata: Option<Value>,
     /// Fields the source format carried that the IR has no slot for. Kept so a
-    /// round trip back to the *same* format is lossless; a crossing render
-    /// ignores them.
+    /// round trip back to the *same* format is lossless. Renderers replay them
+    /// verbatim, so [`crate::translate::request`] clears this when the formats
+    /// differ — the target provider would reject fields it does not know.
     pub passthrough: Map<String, Value>,
 }
 
