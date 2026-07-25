@@ -26,8 +26,10 @@ byte-for-byte and only ever observes.
   of those formats — so Claude Code can drive an OpenAI-compatible provider, and
   Codex or any OpenAI-shaped tool can drive an Anthropic one.
 
-Multi-account pooling for two Claude Max subscriptions, and managed subscription
-credentials, are the planned Phase C.
+- **Managed credentials + account pooling.** A route can draw on credentials
+  switchboard owns instead of the client's, and spread load across several
+  subscriptions — with per-session account affinity, quota tracking, and
+  automatic failover when one account is rate-limited.
 
 ## The one invariant
 
@@ -83,6 +85,11 @@ warm = true                         # cache warming (Anthropic format only)
 base_url = "http://localhost:3000"    # any OpenAI-compatible upstream
 format = "openai.chat"
 
+# auth = "passthrough" (default) forwards the client's own credential.
+# auth = "managed" strips it and injects one from the account pool instead.
+# [routes.anthropic]
+# auth = "managed"
+
 # Optional per-route model aliases — the one sanctioned body rewrite.
 [routes.nim.models]
 "claude-sonnet-5" = "gpt-5"
@@ -107,7 +114,56 @@ poll_interval_sec = 5
 dir = "~/.switchboard/logs"
 summary_flush_interval_sec = 15
 session_idle_timeout_sec = 1800
+
+[accounts]                          # only used by auth = "managed" routes
+dir = "~/.switchboard/auth"
+strategy = "best"                   # best | next-available | consume-first
+threshold = 0.9                     # utilization at which new sessions move on
+margin = 0.1                        # hysteresis, so accounts don't ping-pong
 ```
+
+## Multiple subscriptions
+
+Import the credentials you already have, then mark a route `auth = "managed"`:
+
+```sh
+switchboard accounts import claude-code work      # from Claude Code's store
+switchboard accounts import claude-code personal   # log in as the other account first
+switchboard accounts import codex codex            # from ~/.codex/auth.json
+switchboard accounts add anthropic ci --stdin      # or a raw API key
+switchboard accounts list
+```
+
+Credentials are stored one file per account under `~/.switchboard/auth`, mode
+`0600`, and are never logged, never written to the event log, and never included
+in `/status`.
+
+How accounts are chosen:
+
+- **A session pins to one account.** Prompt cache is per-account, so moving a
+  live session would throw away its cached prefix. A session only moves when its
+  account becomes unusable.
+- **New sessions** go to the account the strategy prefers — most remaining quota
+  (`best`), first in label order (`next-available`), or the soonest-resetting
+  window first (`consume-first`, use-it-or-lose-it).
+- **Quota is learned passively** from `anthropic-ratelimit-unified-*` response
+  headers. No polling, no extra requests.
+- **A 429 fails over.** The account is marked spent (honoring `retry-after`), the
+  request is replayed once on another account, and an `account_switched` event is
+  logged. A rate-limited request consumed nothing upstream, which is why this one
+  POST retry is safe.
+- **When every account is spent**, switchboard answers `429` with `retry-after`
+  rather than hammering the upstream.
+
+`switchboard status` reports each account's 5h / 7d utilization, reset times, and
+how many sessions are pinned to it.
+
+### Token refresh is not implemented yet
+
+Imported OAuth credentials carry their refresh token, but switchboard does not
+refresh them. When one expires the pool skips it (and `accounts list` shows
+`expired`) — re-import from the source CLI to get a fresh one. Wiring refresh
+needs each provider's token endpoint and client id, which are not guessed here.
 
 ## Run
 

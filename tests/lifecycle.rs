@@ -13,7 +13,7 @@ use bytes::Bytes;
 use http::HeaderValue;
 use tempfile::TempDir;
 
-use switchboard::config::{Config, Glob, LogsCfg, Route, Rule, WarmingCfg};
+use switchboard::config::{Config, Glob, LogsCfg, Route, Rule};
 use switchboard::eventlog::{Event, EventWriterHandle, read_summary, spawn_event_writer};
 use switchboard::state::AppState;
 use switchboard::stats::status_snapshot;
@@ -84,19 +84,12 @@ async fn spawn_switchboard(upstream: SocketAddr, idle_timeout: f64) -> Sb {
             pattern: Glob::new("*"),
             route: "anthropic".to_string(),
         }],
-        warming: WarmingCfg {
-            enabled: false,
-            idle_threshold_sec: 270.0,
-            warm_interval_sec: 270.0,
-            max_cycles: Some(4),
-            subagent_active_window_sec: 540.0,
-            poll_interval_sec: 5.0,
-        },
         logs: LogsCfg {
             dir: logs.clone(),
             summary_flush_interval_sec: 15.0,
             session_idle_timeout_sec: idle_timeout,
         },
+        ..Default::default()
     };
     let (writer, _join) = spawn_event_writer(logs.clone());
     let app = AppState::new(cfg, writer.clone()).unwrap();

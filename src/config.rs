@@ -14,6 +14,7 @@ pub struct Config {
     pub rules: Vec<Rule>,
     pub warming: WarmingCfg,
     pub logs: LogsCfg,
+    pub accounts: AccountsCfg,
 }
 
 #[derive(Debug, Clone)]
@@ -31,6 +32,20 @@ pub struct Route {
     /// Model-name rewrites applied on the way out, e.g. `claude-sonnet-5 = "gpt-5"`.
     /// This is the ONE sanctioned body rewrite — everything else is preserved.
     pub models: BTreeMap<String, String>,
+    /// Whose credential reaches this upstream.
+    pub auth: AuthMode,
+}
+
+/// Where a route's upstream credential comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AuthMode {
+    /// Forward whatever the client sent. The default, and what Phase A/B do.
+    #[default]
+    Passthrough,
+    /// Strip the client's credential and inject one switchboard owns, drawn from
+    /// the account pool for `provider`. Required for cross-subscription use and
+    /// for quota-aware account switching.
+    Managed { provider: crate::auth::Provider },
 }
 
 impl Route {
@@ -51,6 +66,7 @@ impl Default for Route {
             warm: false,
             format: WireFormat::Anthropic,
             models: BTreeMap::new(),
+            auth: AuthMode::Passthrough,
         }
     }
 }
@@ -112,11 +128,65 @@ pub struct WarmingCfg {
     pub poll_interval_sec: f64,
 }
 
+/// Account-pool tunables, plus where credentials live on disk.
+#[derive(Debug, Clone)]
+pub struct AccountsCfg {
+    pub dir: PathBuf,
+    pub pool: crate::auth::pool::PoolConfig,
+}
+
+impl Default for AccountsCfg {
+    fn default() -> AccountsCfg {
+        AccountsCfg {
+            dir: crate::auth::store::default_auth_dir(),
+            pool: crate::auth::pool::PoolConfig::default(),
+        }
+    }
+}
+
+/// A starting point for building a `Config` in code (tests, embedders): fill in
+/// `routes` and `rules` and take the rest. Not a servable config on its own —
+/// `load()` is the validated path, and it enforces the terminal-rule invariant
+/// that `pick_route` relies on.
+impl Default for Config {
+    fn default() -> Config {
+        Config {
+            listen: "127.0.0.1:4141".parse().expect("literal is a valid addr"),
+            routes: BTreeMap::new(),
+            rules: Vec::new(),
+            warming: WarmingCfg {
+                enabled: false,
+                idle_threshold_sec: 270.0,
+                warm_interval_sec: 270.0,
+                max_cycles: Some(4),
+                subagent_active_window_sec: 540.0,
+                poll_interval_sec: 5.0,
+            },
+            logs: LogsCfg {
+                dir: std::env::temp_dir(),
+                summary_flush_interval_sec: 15.0,
+                session_idle_timeout_sec: 1800.0,
+            },
+            accounts: AccountsCfg::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LogsCfg {
     pub dir: PathBuf,
     pub summary_flush_interval_sec: f64,
     pub session_idle_timeout_sec: f64,
+}
+
+impl Default for LogsCfg {
+    fn default() -> LogsCfg {
+        LogsCfg {
+            dir: std::env::temp_dir(),
+            summary_flush_interval_sec: 15.0,
+            session_idle_timeout_sec: 1800.0,
+        }
+    }
 }
 
 /// A minimal glob supporting only `*` (matches any run of characters, including empty).
@@ -248,6 +318,14 @@ poll_interval_sec = 5
 dir = "~/.switchboard/logs"
 summary_flush_interval_sec = 15
 session_idle_timeout_sec = 1800
+
+# Only used by routes with auth = "managed". Populate with
+# `switchboard accounts import claude-code <label>`.
+[accounts]
+dir = "~/.switchboard/auth"
+strategy = "best"                 # best | next-available | consume-first
+threshold = 0.9
+margin = 0.1
 "#;
 
 /// Load and validate the config at `path`. Fails fast, aggregating every validation error.
@@ -283,6 +361,28 @@ struct RawConfig {
     warming: RawWarming,
     #[serde(default)]
     logs: RawLogs,
+    #[serde(default)]
+    accounts: RawAccounts,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct RawAccounts {
+    dir: String,
+    strategy: String,
+    threshold: f64,
+    margin: f64,
+}
+
+impl Default for RawAccounts {
+    fn default() -> Self {
+        RawAccounts {
+            dir: "~/.switchboard/auth".to_string(),
+            strategy: "best".to_string(),
+            threshold: 0.9,
+            margin: 0.1,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -295,6 +395,9 @@ struct RawRoute {
     format: String,
     #[serde(default)]
     models: BTreeMap<String, String>,
+    /// "passthrough" (default), or "managed" to draw from the account pool.
+    #[serde(default)]
+    auth: Option<String>,
 }
 
 fn default_format() -> String {
@@ -409,6 +512,25 @@ impl RawConfig {
                     None
                 }
             };
+            // "managed" draws from the pool for the provider implied by the
+            // route's format, so the credential kind always matches the wire shape.
+            let auth = match raw.auth.as_deref() {
+                None | Some("passthrough") => Some(AuthMode::Passthrough),
+                Some("managed") => format.map(|f| AuthMode::Managed {
+                    provider: match f {
+                        WireFormat::Anthropic => crate::auth::Provider::Anthropic,
+                        WireFormat::OpenaiChat | WireFormat::OpenaiResponses => {
+                            crate::auth::Provider::Openai
+                        }
+                    },
+                }),
+                Some(other) => {
+                    errors.push(format!(
+                        "route \"{name}\": unknown auth \"{other}\" (expected passthrough or managed)"
+                    ));
+                    None
+                }
+            };
             // The warm request is an Anthropic Messages body sent straight to the
             // upstream, so warming a non-Anthropic route would post a body the
             // upstream cannot parse.
@@ -419,7 +541,7 @@ impl RawConfig {
             }
             match Url::parse(&raw.base_url) {
                 Ok(url) if matches!(url.scheme(), "http" | "https") => {
-                    if let Some(format) = format {
+                    if let (Some(format), Some(auth)) = (format, auth) {
                         routes.insert(
                             name.clone(),
                             Route {
@@ -427,6 +549,7 @@ impl RawConfig {
                                 warm: raw.warm,
                                 format,
                                 models: raw.models.clone(),
+                                auth,
                             },
                         );
                     }
@@ -497,6 +620,35 @@ impl RawConfig {
             poll_interval_sec: self.warming.poll_interval_sec,
         };
 
+        let strategy = match crate::auth::Strategy::parse(&self.accounts.strategy) {
+            Some(s) => Some(s),
+            None => {
+                errors.push(format!(
+                    "accounts.strategy must be best, next-available, or consume-first, got \"{}\"",
+                    self.accounts.strategy
+                ));
+                None
+            }
+        };
+        for (field, value) in [
+            ("threshold", self.accounts.threshold),
+            ("margin", self.accounts.margin),
+        ] {
+            if !(0.0..=1.0).contains(&value) {
+                errors.push(format!(
+                    "accounts.{field} must be between 0 and 1, got {value}"
+                ));
+            }
+        }
+        let accounts = AccountsCfg {
+            dir: expand_tilde(&self.accounts.dir),
+            pool: crate::auth::pool::PoolConfig {
+                strategy: strategy.unwrap_or_default(),
+                threshold: self.accounts.threshold,
+                margin: self.accounts.margin,
+            },
+        };
+
         let logs = LogsCfg {
             dir: expand_tilde(&self.logs.dir),
             summary_flush_interval_sec: self.logs.summary_flush_interval_sec,
@@ -513,6 +665,7 @@ impl RawConfig {
             rules,
             warming,
             logs,
+            accounts,
         })
     }
 }

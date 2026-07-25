@@ -19,7 +19,7 @@ use http::HeaderValue;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 
-use switchboard::config::{Config, Glob, LogsCfg, Route, Rule, WarmingCfg, WireFormat};
+use switchboard::config::{Config, Glob, Route, Rule, WireFormat};
 use switchboard::eventlog::spawn_event_writer;
 use switchboard::proxy;
 use switchboard::state::AppState;
@@ -85,7 +85,7 @@ async fn spawn_mock(frames: Vec<String>, content_type: &'static str) -> (SocketA
 
 /// switchboard with one route in `format`, catching all models.
 async fn spawn_switchboard(upstream: SocketAddr, format: WireFormat) -> SocketAddr {
-    let tmp = std::env::temp_dir();
+    let _tmp = std::env::temp_dir();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
@@ -105,19 +105,7 @@ async fn spawn_switchboard(upstream: SocketAddr, format: WireFormat) -> SocketAd
             pattern: Glob::new("*"),
             route: "up".to_string(),
         }],
-        warming: WarmingCfg {
-            enabled: false,
-            idle_threshold_sec: 270.0,
-            warm_interval_sec: 270.0,
-            max_cycles: Some(4),
-            subagent_active_window_sec: 540.0,
-            poll_interval_sec: 5.0,
-        },
-        logs: LogsCfg {
-            dir: tmp,
-            summary_flush_interval_sec: 15.0,
-            session_idle_timeout_sec: 1800.0,
-        },
+        ..Default::default()
     };
     let (writer, _join) = spawn_event_writer(std::env::temp_dir());
     let app = AppState::new(cfg, writer).unwrap();
@@ -420,19 +408,7 @@ async fn models_endpoint_lists_routable_models() {
                 route: "nim".to_string(),
             },
         ],
-        warming: WarmingCfg {
-            enabled: false,
-            idle_threshold_sec: 270.0,
-            warm_interval_sec: 270.0,
-            max_cycles: Some(4),
-            subagent_active_window_sec: 540.0,
-            poll_interval_sec: 5.0,
-        },
-        logs: LogsCfg {
-            dir: std::env::temp_dir(),
-            summary_flush_interval_sec: 15.0,
-            session_idle_timeout_sec: 1800.0,
-        },
+        ..Default::default()
     };
     let (writer, _join) = spawn_event_writer(std::env::temp_dir());
     let app = AppState::new(cfg, writer).unwrap();

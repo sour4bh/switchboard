@@ -87,6 +87,7 @@ async fn warm_request_is_shaped_and_sent_direct_with_replayed_headers() {
 
     let job = WarmJob {
         lineage: switchboard::lineage::LineageId::empty(),
+        auth: switchboard::config::AuthMode::Passthrough,
         body: json!({
             "model": "claude-sonnet-5",
             "max_tokens": 1,
@@ -221,6 +222,8 @@ async fn spawn_switchboard_warm(upstream: SocketAddr) -> Sb {
             pattern: Glob::new("*"),
             route: "anthropic".to_string(),
         }],
+        // Zero thresholds + a fast poll so the warmer fires immediately instead
+        // of after the production 270s idle window.
         warming: WarmingCfg {
             enabled: true,
             idle_threshold_sec: 0.0,
@@ -231,9 +234,9 @@ async fn spawn_switchboard_warm(upstream: SocketAddr) -> Sb {
         },
         logs: LogsCfg {
             dir: logs.clone(),
-            summary_flush_interval_sec: 15.0,
-            session_idle_timeout_sec: 1800.0,
+            ..Default::default()
         },
+        ..Default::default()
     };
     let (writer, _join) = spawn_event_writer(logs.clone());
     let app = AppState::new(cfg, writer.clone()).unwrap();

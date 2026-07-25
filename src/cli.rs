@@ -19,6 +19,66 @@ pub enum Command {
     Stats(StatsArgs),
     /// Query a running daemon's /status endpoint.
     Status(StatusArgs),
+    /// Manage the credentials switchboard uses on `auth = "managed"` routes.
+    Accounts(AccountsArgs),
+}
+
+#[derive(Debug, clap::Args)]
+pub struct AccountsArgs {
+    #[command(subcommand)]
+    pub command: AccountsCommand,
+    /// Credential directory (default: ~/.switchboard/auth).
+    #[arg(long, global = true)]
+    pub dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AccountsCommand {
+    /// Show each account with its known 5h / 7d usage.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Copy a credential out of Claude Code or Codex into switchboard's store.
+    Import {
+        /// Which CLI to read from.
+        #[arg(value_enum)]
+        source: ImportSource,
+        /// Label to store it under, e.g. "work" or "personal".
+        account: String,
+    },
+    /// Store a raw API key.
+    Add {
+        #[arg(value_enum)]
+        provider: ProviderArg,
+        account: String,
+        /// The key. Prefer `--stdin` so it stays out of your shell history.
+        #[arg(long, conflicts_with = "stdin")]
+        key: Option<String>,
+        /// Read the key from stdin instead of an argument.
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// Forget an account.
+    Remove {
+        #[arg(value_enum)]
+        provider: ProviderArg,
+        account: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum ImportSource {
+    /// Claude Code's stored subscription credential (macOS Keychain, else file).
+    ClaudeCode,
+    /// Codex's ~/.codex/auth.json.
+    Codex,
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum ProviderArg {
+    Anthropic,
+    Openai,
 }
 
 #[derive(Debug, clap::Args)]

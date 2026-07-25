@@ -9,7 +9,7 @@ use axum::Router;
 use axum::response::IntoResponse;
 use tempfile::TempDir;
 
-use switchboard::config::{Config, Glob, LogsCfg, Route, Rule, WarmingCfg};
+use switchboard::config::{Config, Glob, LogsCfg, Route, Rule};
 use switchboard::eventlog::{EventWriterHandle, spawn_event_writer};
 use switchboard::proxy;
 use switchboard::state::AppState;
@@ -67,19 +67,11 @@ async fn spawn_switchboard(anthropic: SocketAddr, fallback: SocketAddr) -> Switc
                 route: "nim".to_string(),
             },
         ],
-        warming: WarmingCfg {
-            enabled: false,
-            idle_threshold_sec: 270.0,
-            warm_interval_sec: 270.0,
-            max_cycles: Some(4),
-            subagent_active_window_sec: 540.0,
-            poll_interval_sec: 5.0,
-        },
         logs: LogsCfg {
             dir: logs.clone(),
-            summary_flush_interval_sec: 15.0,
-            session_idle_timeout_sec: 1800.0,
+            ..Default::default()
         },
+        ..Default::default()
     };
     let (writer, _join) = spawn_event_writer(logs.clone());
     let app = AppState::new(cfg, writer.clone()).unwrap();

@@ -15,7 +15,7 @@ use http::HeaderValue;
 use http::header::HeaderMap;
 use parking_lot::Mutex;
 
-use switchboard::config::{Config, Glob, LogsCfg, Route, Rule, WarmingCfg};
+use switchboard::config::{Config, Glob, Route, Rule};
 use switchboard::eventlog::spawn_event_writer;
 use switchboard::proxy;
 use switchboard::state::AppState;
@@ -103,19 +103,7 @@ fn test_config(upstream_base: &str, listen: SocketAddr) -> Config {
             pattern: Glob::new("*"),
             route: "up".to_string(),
         }],
-        warming: WarmingCfg {
-            enabled: false,
-            idle_threshold_sec: 270.0,
-            warm_interval_sec: 270.0,
-            max_cycles: Some(4),
-            subagent_active_window_sec: 540.0,
-            poll_interval_sec: 5.0,
-        },
-        logs: LogsCfg {
-            dir: std::env::temp_dir(),
-            summary_flush_interval_sec: 15.0,
-            session_idle_timeout_sec: 1800.0,
-        },
+        ..Default::default()
     }
 }
 

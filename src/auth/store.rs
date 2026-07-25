@@ -1,0 +1,590 @@
+//! Credential storage.
+//!
+//! One file per account at `~/.switchboard/auth/<provider>-<account>.json`, mode
+//! 0600. Secrets live here and in memory only: they are never logged, never
+//! written to the event log, and never included in `/status`.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use http::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// The beta flag Anthropic requires alongside an OAuth bearer token. Without it
+/// `/v1/messages` rejects the request even with a valid token.
+const ANTHROPIC_OAUTH_BETA: &str = "oauth-2025-04-20";
+
+/// Treat a token as expired this many seconds before its stated expiry, so a
+/// request never leaves with a credential that dies in flight.
+pub const EXPIRY_SKEW_SEC: f64 = 60.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Provider {
+    Anthropic,
+    Openai,
+}
+
+impl Provider {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Provider::Anthropic => "anthropic",
+            Provider::Openai => "openai",
+        }
+    }
+}
+
+/// A credential's secret material. `Debug` is implemented by hand to redact it —
+/// deriving Debug here would leak tokens into any log line or panic message.
+/// `PartialEq` only (no `Eq`): the OAuth expiry is an `f64`.
+#[derive(Clone, PartialEq)]
+pub enum Secret {
+    ApiKey(String),
+    OAuth {
+        access: String,
+        refresh: Option<String>,
+        /// Unix seconds. `None` means unknown, which is treated as never-expiring
+        /// (the upstream will reject it if wrong).
+        expires_at: Option<f64>,
+    },
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Secret::ApiKey(_) => f.write_str("ApiKey(<redacted>)"),
+            Secret::OAuth { expires_at, .. } => f
+                .debug_struct("OAuth")
+                .field("access", &"<redacted>")
+                .field("refresh", &"<redacted>")
+                .field("expires_at", expires_at)
+                .finish(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Credential {
+    pub provider: Provider,
+    /// Human-chosen label, e.g. "work" / "personal". Unique per provider.
+    pub account: String,
+    pub secret: Secret,
+    /// Informational, from the source CLI (e.g. "max"). Not used for routing.
+    pub subscription: Option<String>,
+}
+
+impl Credential {
+    /// Whether this credential is unusable now (expired, within the skew).
+    pub fn is_expired(&self, now: f64) -> bool {
+        match &self.secret {
+            Secret::ApiKey(_) => false,
+            Secret::OAuth { expires_at, .. } => {
+                expires_at.is_some_and(|exp| now + EXPIRY_SKEW_SEC >= exp)
+            }
+        }
+    }
+
+    pub fn refresh_token(&self) -> Option<&str> {
+        match &self.secret {
+            Secret::OAuth { refresh, .. } => refresh.as_deref(),
+            Secret::ApiKey(_) => None,
+        }
+    }
+
+    /// Write this credential's auth headers, replacing whatever was there.
+    ///
+    /// The caller must have already stripped the client's own auth — mixing an
+    /// injected credential with an inbound one makes the upstream reject the
+    /// request (both headers present) or use the wrong identity.
+    pub fn apply_to(&self, headers: &mut HeaderMap) {
+        headers.remove("x-api-key");
+        headers.remove(AUTHORIZATION);
+        match (&self.secret, self.provider) {
+            (Secret::ApiKey(key), Provider::Anthropic) => {
+                if let Ok(v) = HeaderValue::from_str(key) {
+                    headers.insert("x-api-key", v);
+                }
+            }
+            (Secret::ApiKey(key), Provider::Openai) => {
+                if let Ok(v) = HeaderValue::from_str(&format!("Bearer {key}")) {
+                    headers.insert(AUTHORIZATION, v);
+                }
+            }
+            (Secret::OAuth { access, .. }, provider) => {
+                if let Ok(v) = HeaderValue::from_str(&format!("Bearer {access}")) {
+                    headers.insert(AUTHORIZATION, v);
+                }
+                if provider == Provider::Anthropic {
+                    // Required for OAuth tokens; harmless to set explicitly.
+                    headers.insert(
+                        "anthropic-beta",
+                        HeaderValue::from_static(ANTHROPIC_OAUTH_BETA),
+                    );
+                }
+            }
+        }
+    }
+}
+
+// ---- On-disk form ----------------------------------------------------------
+
+#[derive(Serialize, Deserialize)]
+struct StoredCredential {
+    provider: Provider,
+    account: String,
+    /// "api_key" or "oauth".
+    kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    api_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    access_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refresh_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_at: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subscription: Option<String>,
+}
+
+impl From<&Credential> for StoredCredential {
+    fn from(c: &Credential) -> StoredCredential {
+        let (kind, api_key, access_token, refresh_token, expires_at) = match &c.secret {
+            Secret::ApiKey(k) => ("api_key", Some(k.clone()), None, None, None),
+            Secret::OAuth {
+                access,
+                refresh,
+                expires_at,
+            } => (
+                "oauth",
+                None,
+                Some(access.clone()),
+                refresh.clone(),
+                *expires_at,
+            ),
+        };
+        StoredCredential {
+            provider: c.provider,
+            account: c.account.clone(),
+            kind: kind.to_string(),
+            api_key,
+            access_token,
+            refresh_token,
+            expires_at,
+            subscription: c.subscription.clone(),
+        }
+    }
+}
+
+impl StoredCredential {
+    fn into_credential(self) -> Option<Credential> {
+        let secret = match self.kind.as_str() {
+            "api_key" => Secret::ApiKey(self.api_key?),
+            "oauth" => Secret::OAuth {
+                access: self.access_token?,
+                refresh: self.refresh_token,
+                expires_at: self.expires_at,
+            },
+            _ => return None,
+        };
+        Some(Credential {
+            provider: self.provider,
+            account: self.account,
+            secret,
+            subscription: self.subscription,
+        })
+    }
+}
+
+/// The default credential directory: `~/.switchboard/auth`.
+pub fn default_auth_dir() -> PathBuf {
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".switchboard")
+        .join("auth")
+}
+
+fn credential_path(dir: &Path, provider: Provider, account: &str) -> PathBuf {
+    dir.join(format!("{}-{}.json", provider.as_str(), account))
+}
+
+/// Persist a credential, creating the directory if needed. The file is written
+/// 0600 — an LLM credential is as sensitive as an SSH key.
+pub fn save(dir: &Path, cred: &Credential) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    restrict_dir(dir)?;
+    let path = credential_path(dir, cred.provider, &cred.account);
+    let json = serde_json::to_string_pretty(&StoredCredential::from(cred))
+        .map_err(std::io::Error::other)?;
+    // Write to a temp file with the right mode, then rename, so the secret is
+    // never briefly world-readable.
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json)?;
+    restrict_file(&tmp)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(path)
+}
+
+pub fn delete(dir: &Path, provider: Provider, account: &str) -> std::io::Result<()> {
+    std::fs::remove_file(credential_path(dir, provider, account))
+}
+
+/// Load every credential in `dir`, skipping unreadable or malformed files.
+/// A missing directory is not an error — it just means no accounts yet.
+pub fn load_all(dir: &Path) -> Vec<Credential> {
+    let mut out: BTreeMap<(Provider, String), Credential> = BTreeMap::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(stored) = serde_json::from_str::<StoredCredential>(&text) else {
+            tracing::warn!(path = %path.display(), "skipping unparseable credential file");
+            continue;
+        };
+        if let Some(cred) = stored.into_credential() {
+            out.insert((cred.provider, cred.account.clone()), cred);
+        }
+    }
+    out.into_values().collect()
+}
+
+#[cfg(unix)]
+fn restrict_file(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(unix)]
+fn restrict_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(not(unix))]
+fn restrict_file(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn restrict_dir(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+// ---- Importing from the provider CLIs --------------------------------------
+
+/// Parse Claude Code's keychain blob (`security find-generic-password -s
+/// "Claude Code-credentials" -w`). Its `expiresAt` is epoch **milliseconds**.
+pub fn import_claude_code(blob: &Value, account: &str) -> Option<Credential> {
+    let oauth = blob.get("claudeAiOauth")?;
+    Some(Credential {
+        provider: Provider::Anthropic,
+        account: account.to_string(),
+        secret: Secret::OAuth {
+            access: oauth.get("accessToken")?.as_str()?.to_string(),
+            refresh: oauth
+                .get("refreshToken")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            expires_at: oauth
+                .get("expiresAt")
+                .and_then(Value::as_f64)
+                .map(|ms| ms / 1000.0),
+        },
+        subscription: oauth
+            .get("subscriptionType")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    })
+}
+
+/// Parse Codex's `~/.codex/auth.json`. Prefers the OAuth tokens; falls back to
+/// a bare `OPENAI_API_KEY` when that is what the file holds.
+pub fn import_codex(blob: &Value, account: &str) -> Option<Credential> {
+    let secret = match blob.get("tokens").and_then(|t| t.get("access_token")) {
+        Some(Value::String(access)) => Secret::OAuth {
+            access: access.clone(),
+            refresh: blob
+                .get("tokens")
+                .and_then(|t| t.get("refresh_token"))
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            // The file records `last_refresh`, not an expiry; leave it unknown and
+            // let the upstream reject a stale token.
+            expires_at: None,
+        },
+        _ => Secret::ApiKey(
+            blob.get("OPENAI_API_KEY")
+                .and_then(Value::as_str)?
+                .to_string(),
+        ),
+    };
+    Some(Credential {
+        provider: Provider::Openai,
+        account: account.to_string(),
+        secret,
+        subscription: blob
+            .get("auth_mode")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    })
+}
+
+/// Read Claude Code's credentials from the macOS keychain.
+#[cfg(target_os = "macos")]
+pub fn read_claude_code_keychain() -> Option<Value> {
+    let out = std::process::Command::new("security")
+        .args([
+            "find-generic-password",
+            "-s",
+            "Claude Code-credentials",
+            "-w",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+/// On non-macOS, Claude Code stores credentials in a file instead.
+#[cfg(not(target_os = "macos"))]
+pub fn read_claude_code_keychain() -> Option<Value> {
+    let path = dirs::home_dir()?.join(".claude").join(".credentials.json");
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+pub fn read_codex_auth() -> Option<Value> {
+    let path = dirs::home_dir()?.join(".codex").join("auth.json");
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn oauth(account: &str, expires_at: Option<f64>) -> Credential {
+        Credential {
+            provider: Provider::Anthropic,
+            account: account.to_string(),
+            secret: Secret::OAuth {
+                access: "at-secret".into(),
+                refresh: Some("rt-secret".into()),
+                expires_at,
+            },
+            subscription: Some("max".into()),
+        }
+    }
+
+    #[test]
+    fn save_load_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let cred = oauth("work", Some(1_800_000_000.0));
+        save(dir.path(), &cred).unwrap();
+
+        let loaded = load_all(dir.path());
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0], cred);
+    }
+
+    #[test]
+    fn api_key_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let cred = Credential {
+            provider: Provider::Openai,
+            account: "key".into(),
+            secret: Secret::ApiKey("sk-abc".into()),
+            subscription: None,
+        };
+        save(dir.path(), &cred).unwrap();
+        assert_eq!(load_all(dir.path())[0], cred);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_credential_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = save(dir.path(), &oauth("work", None)).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "credential file must not be group/world readable"
+        );
+        let dmode = std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            dmode, 0o700,
+            "credential dir must not be group/world readable"
+        );
+        // No temp file left behind holding the secret.
+        assert!(!path.with_extension("json.tmp").exists());
+    }
+
+    #[test]
+    fn load_all_on_missing_dir_is_empty_not_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_all(&dir.path().join("nope")).is_empty());
+    }
+
+    #[test]
+    fn malformed_files_are_skipped_not_fatal() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("anthropic-bad.json"), "{not json").unwrap();
+        std::fs::write(dir.path().join("ignored.txt"), "whatever").unwrap();
+        save(dir.path(), &oauth("good", None)).unwrap();
+        let loaded = load_all(dir.path());
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].account, "good");
+    }
+
+    #[test]
+    fn delete_removes_the_account() {
+        let dir = tempfile::tempdir().unwrap();
+        save(dir.path(), &oauth("work", None)).unwrap();
+        delete(dir.path(), Provider::Anthropic, "work").unwrap();
+        assert!(load_all(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn expiry_honors_skew() {
+        let cred = oauth("work", Some(1000.0));
+        assert!(!cred.is_expired(1000.0 - EXPIRY_SKEW_SEC - 1.0));
+        // Within the skew window it is already considered dead.
+        assert!(cred.is_expired(1000.0 - EXPIRY_SKEW_SEC + 1.0));
+        assert!(cred.is_expired(2000.0));
+        // Unknown expiry and API keys never expire on their own.
+        assert!(!oauth("work", None).is_expired(f64::MAX));
+        assert!(
+            !Credential {
+                provider: Provider::Anthropic,
+                account: "k".into(),
+                secret: Secret::ApiKey("sk".into()),
+                subscription: None,
+            }
+            .is_expired(f64::MAX)
+        );
+    }
+
+    #[test]
+    fn anthropic_oauth_sets_bearer_and_beta_and_clears_api_key() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-api-key", HeaderValue::from_static("client-key"));
+        oauth("work", None).apply_to(&mut headers);
+        assert!(
+            headers.get("x-api-key").is_none(),
+            "the client's own key must be replaced, not accompanied"
+        );
+        assert_eq!(headers.get(AUTHORIZATION).unwrap(), "Bearer at-secret");
+        assert_eq!(headers.get("anthropic-beta").unwrap(), ANTHROPIC_OAUTH_BETA);
+    }
+
+    #[test]
+    fn anthropic_api_key_uses_x_api_key() {
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer stale"));
+        Credential {
+            provider: Provider::Anthropic,
+            account: "k".into(),
+            secret: Secret::ApiKey("sk-ant-x".into()),
+            subscription: None,
+        }
+        .apply_to(&mut headers);
+        assert_eq!(headers.get("x-api-key").unwrap(), "sk-ant-x");
+        assert!(headers.get(AUTHORIZATION).is_none());
+    }
+
+    #[test]
+    fn openai_api_key_uses_bearer() {
+        let mut headers = HeaderMap::new();
+        Credential {
+            provider: Provider::Openai,
+            account: "k".into(),
+            secret: Secret::ApiKey("sk-oai".into()),
+            subscription: None,
+        }
+        .apply_to(&mut headers);
+        assert_eq!(headers.get(AUTHORIZATION).unwrap(), "Bearer sk-oai");
+        // No Anthropic beta flag on an OpenAI credential.
+        assert!(headers.get("anthropic-beta").is_none());
+    }
+
+    #[test]
+    fn secret_debug_never_reveals_material() {
+        let cred = oauth("work", Some(5.0));
+        let rendered = format!("{cred:?}");
+        assert!(!rendered.contains("at-secret"), "{rendered}");
+        assert!(!rendered.contains("rt-secret"), "{rendered}");
+        assert!(rendered.contains("redacted"));
+
+        let key = Secret::ApiKey("sk-super-secret".into());
+        let rendered = format!("{key:?}");
+        assert!(!rendered.contains("sk-super-secret"));
+    }
+
+    #[test]
+    fn imports_claude_code_keychain_blob() {
+        // Shape as produced by `security find-generic-password -s
+        // "Claude Code-credentials" -w`; expiresAt is epoch MILLIseconds.
+        let blob = json!({
+            "claudeAiOauth": {
+                "accessToken": "at",
+                "refreshToken": "rt",
+                "expiresAt": 1_780_000_000_000i64,
+                "scopes": ["user:inference"],
+                "subscriptionType": "max",
+            },
+            "mcpOAuth": {"unrelated": {}},
+        });
+        let cred = import_claude_code(&blob, "personal").unwrap();
+        assert_eq!(cred.provider, Provider::Anthropic);
+        assert_eq!(cred.account, "personal");
+        assert_eq!(cred.subscription.as_deref(), Some("max"));
+        match cred.secret {
+            Secret::OAuth {
+                access,
+                refresh,
+                expires_at,
+            } => {
+                assert_eq!(access, "at");
+                assert_eq!(refresh.as_deref(), Some("rt"));
+                // Milliseconds converted to seconds — reading it as seconds would
+                // put the expiry ~55,000 years out and never refresh.
+                assert_eq!(expires_at, Some(1_780_000_000.0));
+            }
+            other => panic!("expected OAuth, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn imports_codex_oauth_and_api_key_forms() {
+        let oauth_blob = json!({
+            "auth_mode": "chatgpt",
+            "tokens": {"access_token": "at", "refresh_token": "rt", "account_id": "acc"},
+            "OPENAI_API_KEY": Value::Null,
+        });
+        let cred = import_codex(&oauth_blob, "codex").unwrap();
+        assert_eq!(cred.provider, Provider::Openai);
+        assert!(matches!(cred.secret, Secret::OAuth { .. }));
+        assert_eq!(cred.subscription.as_deref(), Some("chatgpt"));
+
+        let key_blob = json!({"auth_mode": "apikey", "OPENAI_API_KEY": "sk-oai"});
+        let cred = import_codex(&key_blob, "codex").unwrap();
+        assert_eq!(cred.secret, Secret::ApiKey("sk-oai".into()));
+    }
+
+    #[test]
+    fn import_returns_none_on_unrecognized_blob() {
+        assert!(import_claude_code(&json!({"other": 1}), "x").is_none());
+        assert!(import_codex(&json!({"nothing": true}), "x").is_none());
+    }
+}

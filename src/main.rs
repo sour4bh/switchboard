@@ -21,6 +21,7 @@ fn main() -> ExitCode {
         Command::Serve(args) => serve(args),
         Command::Stats(args) => run_stats(args),
         Command::Status(args) => run_status(args),
+        Command::Accounts(args) => run_accounts(args),
     }
 }
 
@@ -177,4 +178,184 @@ fn default_logs_dir() -> PathBuf {
                 .join(".switchboard")
                 .join("logs")
         })
+}
+
+/// `switchboard accounts …` — inspect and manage managed credentials.
+fn run_accounts(args: cli::AccountsArgs) -> ExitCode {
+    use switchboard::auth::store::{self, Credential, Provider, Secret};
+
+    let dir = args.dir.clone().unwrap_or_else(|| {
+        // Prefer the configured directory so the CLI and the daemon agree.
+        config::load(&config::default_config_path())
+            .map(|c| c.accounts.dir)
+            .unwrap_or_else(|_| store::default_auth_dir())
+    });
+    let provider_of = |p: cli::ProviderArg| match p {
+        cli::ProviderArg::Anthropic => Provider::Anthropic,
+        cli::ProviderArg::Openai => Provider::Openai,
+    };
+
+    match args.command {
+        cli::AccountsCommand::List { json } => {
+            let creds = store::load_all(&dir);
+            if json {
+                let rows: Vec<_> = creds
+                    .iter()
+                    .map(|c| {
+                        serde_json::json!({
+                            "provider": c.provider.as_str(),
+                            "account": c.account,
+                            "kind": match c.secret {
+                                Secret::ApiKey(_) => "api_key",
+                                Secret::OAuth { .. } => "oauth",
+                            },
+                            "subscription": c.subscription,
+                            "expired": c.is_expired(state::unix_now()),
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rows).unwrap_or_default()
+                );
+                return ExitCode::SUCCESS;
+            }
+            if creds.is_empty() {
+                println!("No accounts in {}.", dir.display());
+                println!("Add one with:  switchboard accounts import claude-code work");
+                return ExitCode::SUCCESS;
+            }
+            // Live quota lives in the running daemon, not on disk; point at
+            // /status rather than printing zeros that look like real data.
+            println!(
+                "{:<10} {:<14} {:<8} {:<12} STATE",
+                "PROVIDER", "ACCOUNT", "KIND", "SUB"
+            );
+            let now = state::unix_now();
+            for c in &creds {
+                println!(
+                    "{:<10} {:<14} {:<8} {:<12} {}",
+                    c.provider.as_str(),
+                    c.account,
+                    match c.secret {
+                        Secret::ApiKey(_) => "api_key",
+                        Secret::OAuth { .. } => "oauth",
+                    },
+                    c.subscription.as_deref().unwrap_or("-"),
+                    if c.is_expired(now) { "expired" } else { "ok" },
+                );
+            }
+            println!("\nLive 5h/7d usage is tracked by the running daemon: switchboard status");
+            ExitCode::SUCCESS
+        }
+
+        cli::AccountsCommand::Import { source, account } => {
+            let (blob, parsed) = match source {
+                cli::ImportSource::ClaudeCode => (
+                    store::read_claude_code_keychain(),
+                    store::import_claude_code as fn(&serde_json::Value, &str) -> Option<Credential>,
+                ),
+                cli::ImportSource::Codex => (
+                    store::read_codex_auth(),
+                    store::import_codex as fn(&serde_json::Value, &str) -> Option<Credential>,
+                ),
+            };
+            let Some(blob) = blob else {
+                eprintln!(
+                    "could not read that CLI's credentials — is it logged in on this machine?"
+                );
+                return ExitCode::FAILURE;
+            };
+            let Some(cred) = parsed(&blob, &account) else {
+                eprintln!("credentials found but not in the expected shape; nothing imported");
+                return ExitCode::FAILURE;
+            };
+            match store::save(&dir, &cred) {
+                Ok(path) => {
+                    println!(
+                        "imported {} account \"{}\" -> {}",
+                        cred.provider.as_str(),
+                        account,
+                        path.display()
+                    );
+                    if cred.refresh_token().is_none() {
+                        println!(
+                            "note: no refresh token in the source; this credential \
+                             will stop working when it expires"
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("failed to save credential: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+
+        cli::AccountsCommand::Add {
+            provider,
+            account,
+            key,
+            stdin,
+        } => {
+            let key = match (key, stdin) {
+                (Some(k), _) => k,
+                (None, true) => {
+                    let mut buf = String::new();
+                    if std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf).is_err() {
+                        eprintln!("failed to read the key from stdin");
+                        return ExitCode::FAILURE;
+                    }
+                    buf.trim().to_string()
+                }
+                (None, false) => {
+                    eprintln!("supply the key with --key <KEY> or pipe it via --stdin");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if key.is_empty() {
+                eprintln!("the key is empty; nothing stored");
+                return ExitCode::FAILURE;
+            }
+            let cred = Credential {
+                provider: provider_of(provider),
+                account: account.clone(),
+                secret: Secret::ApiKey(key),
+                subscription: None,
+            };
+            match store::save(&dir, &cred) {
+                Ok(path) => {
+                    println!(
+                        "stored {} account \"{}\" -> {}",
+                        cred.provider.as_str(),
+                        account,
+                        path.display()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("failed to save credential: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+
+        cli::AccountsCommand::Remove { provider, account } => {
+            match store::delete(&dir, provider_of(provider), &account) {
+                Ok(()) => {
+                    println!(
+                        "removed {} account \"{}\"",
+                        provider_of(provider).as_str(),
+                        account
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("failed to remove: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+    }
 }

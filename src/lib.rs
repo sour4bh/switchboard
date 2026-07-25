@@ -2,6 +2,7 @@
 //!
 //! Library surface shared by the `switchboard` binary and the integration tests.
 
+pub mod auth;
 pub mod config;
 pub mod eventlog;
 pub mod flush;
