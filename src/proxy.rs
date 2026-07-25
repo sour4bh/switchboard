@@ -186,6 +186,27 @@ fn observed_response(
 ) -> Response {
     let status = resp.status();
     let headers = filter_response_headers(resp.headers());
+
+    // An error status carries no usage, so without this the turn would be
+    // indistinguishable from a successful usage-less one. Record it explicitly:
+    // rate limits (429) and overloads (529) are exactly what one needs to see when
+    // a session stalls, and account failover keys off them.
+    if !status.is_success() {
+        app.emit(
+            &session_id,
+            &lineage,
+            Event::UpstreamError {
+                status: Some(status.as_u16()),
+                error: status
+                    .canonical_reason()
+                    .unwrap_or("upstream error")
+                    .to_string(),
+            },
+        );
+    }
+
+    // The tee still wraps the body on an error status: it owns the in_flight
+    // decrement, which must happen exactly once regardless of outcome.
     let fin = Finalizer::new(app.clone(), session_id, lineage);
     let tee = TeeBody::new(Box::pin(resp.bytes_stream()), fin);
     let mut response = Response::new(Body::from_stream(tee));

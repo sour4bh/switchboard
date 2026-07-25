@@ -390,12 +390,24 @@ impl AppState {
         route: &str,
         now: f64,
     ) -> RequestObs {
+        // First sight of a session needs its prior summary off disk to seed the
+        // accumulator. Read it BEFORE locking: the critical section must stay
+        // synchronous and allocation-light, never blocked on file I/O. Racing
+        // readers would load the same file, so a redundant seed is discarded
+        // harmlessly by or_insert_with below.
+        let seed = if self.0.sessions.lock().contains_key(session_id) {
+            None
+        } else {
+            Some(
+                read_summary(&self.0.cfg.logs.dir, session_id)
+                    .map(|prev| SummaryAccum::seed_from(&prev))
+                    .unwrap_or_default(),
+            )
+        };
+
         let mut sessions = self.0.sessions.lock();
         let entry = sessions.entry(session_id.to_string()).or_insert_with(|| {
-            let accum = read_summary(&self.0.cfg.logs.dir, session_id)
-                .map(|prev| SummaryAccum::seed_from(&prev))
-                .unwrap_or_default();
-            SessionEntry::new(session_id.to_string(), accum, now)
+            SessionEntry::new(session_id.to_string(), seed.unwrap_or_default(), now)
         });
         let new_session = entry.seen_lineages.is_empty();
         let new_lineage = !entry.seen_lineages.contains(lineage);
@@ -434,7 +446,13 @@ impl AppState {
         let mut sessions = self.0.sessions.lock();
         let mut retire: Vec<String> = Vec::new();
         for (sid, entry) in sessions.iter_mut() {
-            if now - entry.last_activity > idle_timeout {
+            // Never retire a session with work outstanding. A proxied request
+            // (in_flight) or an in-progress warm both span an .await during which
+            // their completion re-locks this map; evicting underneath them drops
+            // the response/warm_result accounting on the floor and leaves the
+            // summary skewed (e.g. warm_fired banked with no matching cache_read).
+            let busy = entry.state.total_in_flight() > 0 || entry.episode.in_progress;
+            if !busy && now - entry.last_activity > idle_timeout {
                 actions.push(FlushAction {
                     session_id: sid.clone(),
                     summary_json: summary_line(entry),

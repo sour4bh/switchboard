@@ -159,6 +159,58 @@ async fn idle_retirement_then_resurrection_keeps_totals_monotonic() {
 }
 
 #[tokio::test]
+async fn busy_sessions_are_never_retired() {
+    let mock = spawn_mock().await;
+    let sb = spawn_switchboard(mock, 0.0).await;
+
+    drive(sb.addr, "sessBusy").await;
+
+    // A session with a proxied request still in flight must survive a retirement
+    // pass: its Finalizer re-locks the map on completion, and evicting underneath
+    // it would drop the response accounting.
+    {
+        let mut sessions = sb.app.lock_sessions();
+        let entry = sessions.get_mut("sessBusy").unwrap();
+        entry.state.on_request(
+            switchboard::lineage::LineageId::from_request_body(&serde_json::json!({"model": "m"})),
+            std::sync::Arc::new(serde_json::json!({"model": "m"})),
+            http::HeaderMap::new(),
+            "anthropic",
+            0.0,
+        );
+        assert!(entry.state.total_in_flight() > 0);
+    }
+    flush::flush_once(&sb.app, f64::INFINITY, 0.0);
+    assert!(
+        sb.app.lock_sessions().contains_key("sessBusy"),
+        "session with an in-flight request must not be retired"
+    );
+
+    // Same protection for an in-progress warm, which spans an .await that is not
+    // counted by in_flight.
+    {
+        let mut sessions = sb.app.lock_sessions();
+        let entry = sessions.get_mut("sessBusy").unwrap();
+        entry.state.on_response(
+            &switchboard::lineage::LineageId::from_request_body(&serde_json::json!({"model": "m"})),
+            1.0,
+        );
+        assert_eq!(entry.state.total_in_flight(), 0);
+        entry.episode.in_progress = true;
+    }
+    flush::flush_once(&sb.app, f64::INFINITY, 0.0);
+    assert!(
+        sb.app.lock_sessions().contains_key("sessBusy"),
+        "session with a warm in progress must not be retired"
+    );
+
+    // Once idle, it retires as normal.
+    sb.app.lock_sessions().get_mut("sessBusy").unwrap().episode.in_progress = false;
+    flush::flush_once(&sb.app, f64::INFINITY, 0.0);
+    assert!(!sb.app.lock_sessions().contains_key("sessBusy"));
+}
+
+#[tokio::test]
 async fn status_snapshot_reports_live_session() {
     let mock = spawn_mock().await;
     let sb = spawn_switchboard(mock, 1800.0).await;

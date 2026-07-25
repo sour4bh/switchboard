@@ -52,6 +52,7 @@ async fn spawn_mock() -> SocketAddr {
 }
 
 struct Switchboard {
+    app: AppState,
     addr: SocketAddr,
     writer: EventWriterHandle,
     logs: PathBuf,
@@ -95,10 +96,11 @@ async fn spawn_switchboard(upstream_base: String) -> Switchboard {
     };
     let (writer, _join) = spawn_event_writer(logs.clone());
     let app = AppState::new(cfg, writer.clone()).unwrap();
-    let router = proxy::router(app);
+    let router = proxy::router(app.clone());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
     Switchboard {
+        app,
         addr,
         writer,
         logs,
@@ -160,6 +162,46 @@ async fn two_interleaved_sessions_get_exact_event_sequences() {
         assert_eq!(events[2]["usage"]["cache_creation"], 5);
         assert_eq!(events[2]["usage"]["output"], 42);
     }
+}
+
+#[tokio::test]
+async fn http_error_status_is_recorded_with_its_code() {
+    // An upstream that rate-limits: the turn carries no usage, so without an
+    // explicit error event it would be indistinguishable from a quiet success.
+    let router = Router::new().fallback(|| async {
+        (
+            http::StatusCode::TOO_MANY_REQUESTS,
+            r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#,
+        )
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let sb = spawn_switchboard(format!("http://{mock}")).await;
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{}/v1/messages", sb.addr))
+        .body(body_for("sess429"))
+        .send()
+        .await
+        .unwrap();
+    // The status is passed through to the client untouched.
+    assert_eq!(resp.status(), 429);
+    let _ = resp.bytes().await.unwrap();
+
+    sb.writer.barrier().await;
+    let events = read_events(&sb.logs, "sess429");
+    let err = events
+        .iter()
+        .find(|e| e["event"] == "upstream_error")
+        .expect("429 must be recorded as an upstream_error");
+    assert_eq!(err["status"], 429);
+    assert!(events.iter().all(|e| e["event"] != "usage"));
+
+    // in_flight is still balanced by the tee despite the error status.
+    let sessions = sb.app.lock_sessions();
+    assert_eq!(sessions.get("sess429").unwrap().state.total_in_flight(), 0);
 }
 
 #[tokio::test]
