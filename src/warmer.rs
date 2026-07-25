@@ -1,14 +1,14 @@
 use std::time::Duration;
 
-use http::header::{HeaderMap, ACCEPT_ENCODING};
 use http::HeaderValue;
+use http::header::{ACCEPT_ENCODING, HeaderMap};
 use serde_json::Value;
 
 use crate::config::Config;
 use crate::eventlog::Event;
 use crate::lineage::LineageId;
-use crate::state::{unix_now, AppState, Episode, SessionState};
-use crate::usage::{parse_usage_json, Usage};
+use crate::state::{AppState, Episode, SessionState, unix_now};
+use crate::usage::{Usage, parse_usage_json};
 
 const WARM_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -213,9 +213,7 @@ async fn tick(app: &AppState) {
     for (sid, action) in actions {
         match action {
             Action::Resume { lineage } => app.emit(&sid, &lineage, Event::ResumeDetected),
-            Action::Cap { lineage, cycle } => {
-                app.emit(&sid, &lineage, Event::CapReached { cycle })
-            }
+            Action::Cap { lineage, cycle } => app.emit(&sid, &lineage, Event::CapReached { cycle }),
             Action::Warm(job) => run_warm(app, &sid, *job).await,
         }
     }
@@ -288,7 +286,11 @@ pub async fn send_warm(client: &reqwest::Client, job: &WarmJob) -> Result<Usage,
     let status = resp.status();
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
-        return Err(format!("HTTP {}: {}", status.as_u16(), api_error_message(&text)));
+        return Err(format!(
+            "HTTP {}: {}",
+            status.as_u16(),
+            api_error_message(&text)
+        ));
     }
     let value: Value = resp.json().await.map_err(|e| format!("parse error: {e}"))?;
     Ok(parse_usage_json(&value))
@@ -341,6 +343,7 @@ mod tests {
             Route {
                 base_url: "https://api.anthropic.com".to_string(),
                 warm,
+                ..Default::default()
             },
         );
         Config {
@@ -414,14 +417,20 @@ mod tests {
         let state = session_with_active_subagent(10.0, 20.0);
         let mut ep = Episode::default();
         // now = 100: main idle only 90s (<270).
-        assert_eq!(evaluate(&state, &mut ep, &cfg(true), 100.0), Decision::Nothing);
+        assert_eq!(
+            evaluate(&state, &mut ep, &cfg(true), 100.0),
+            Decision::Nothing
+        );
     }
 
     #[test]
     fn does_not_warm_non_warm_route() {
         let state = session_with_active_subagent(10.0, 20.0);
         let mut ep = Episode::default();
-        assert_eq!(evaluate(&state, &mut ep, &cfg(false), 300.0), Decision::Nothing);
+        assert_eq!(
+            evaluate(&state, &mut ep, &cfg(false), 300.0),
+            Decision::Nothing
+        );
     }
 
     #[test]
@@ -476,7 +485,10 @@ mod tests {
         );
         assert!(ep.cap_emitted);
         // Second time: nothing.
-        assert_eq!(evaluate(&state, &mut ep, &cfg(true), 305.0), Decision::Nothing);
+        assert_eq!(
+            evaluate(&state, &mut ep, &cfg(true), 305.0),
+            Decision::Nothing
+        );
     }
 
     #[test]
@@ -492,7 +504,10 @@ mod tests {
         ep.last_warm_sent = 300.0;
         ep.warm_count = 1;
         // t=400: only 100s since last warm (<270) → nothing.
-        assert_eq!(evaluate(&state, &mut ep, &cfg(true), 400.0), Decision::Nothing);
+        assert_eq!(
+            evaluate(&state, &mut ep, &cfg(true), 400.0),
+            Decision::Nothing
+        );
         // t=580: 280s since last warm → warm again.
         assert!(matches!(
             evaluate(&state, &mut ep, &cfg(true), 580.0),

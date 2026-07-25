@@ -5,16 +5,16 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use axum::Router;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::response::Response;
-use axum::Router;
 use bytes::Bytes;
 use http::HeaderValue;
 use tempfile::TempDir;
 
 use switchboard::config::{Config, Glob, LogsCfg, Route, Rule, WarmingCfg};
-use switchboard::eventlog::{read_summary, spawn_event_writer, Event, EventWriterHandle};
+use switchboard::eventlog::{Event, EventWriterHandle, read_summary, spawn_event_writer};
 use switchboard::state::AppState;
 use switchboard::stats::status_snapshot;
 use switchboard::usage::Usage;
@@ -32,12 +32,17 @@ async fn mock_usage_handler(_req: Request) -> Response {
             if i >= frames.len() {
                 return None;
             }
-            Some((Ok::<Bytes, std::io::Error>(Bytes::from_static(frames[i].as_bytes())), i + 1))
+            Some((
+                Ok::<Bytes, std::io::Error>(Bytes::from_static(frames[i].as_bytes())),
+                i + 1,
+            ))
         }
     });
     let mut resp = Response::new(Body::from_stream(stream));
-    resp.headers_mut()
-        .insert("content-type", HeaderValue::from_static("text/event-stream"));
+    resp.headers_mut().insert(
+        "content-type",
+        HeaderValue::from_static("text/event-stream"),
+    );
     resp
 }
 
@@ -64,11 +69,21 @@ async fn spawn_switchboard(upstream: SocketAddr, idle_timeout: f64) -> Sb {
     let addr = listener.local_addr().unwrap();
 
     let mut routes = BTreeMap::new();
-    routes.insert("anthropic".to_string(), Route { base_url: format!("http://{upstream}"), warm: true });
+    routes.insert(
+        "anthropic".to_string(),
+        Route {
+            base_url: format!("http://{upstream}"),
+            warm: true,
+            ..Default::default()
+        },
+    );
     let cfg = Config {
         listen: addr,
         routes,
-        rules: vec![Rule { pattern: Glob::new("*"), route: "anthropic".to_string() }],
+        rules: vec![Rule {
+            pattern: Glob::new("*"),
+            route: "anthropic".to_string(),
+        }],
         warming: WarmingCfg {
             enabled: false,
             idle_threshold_sec: 270.0,
@@ -77,13 +92,23 @@ async fn spawn_switchboard(upstream: SocketAddr, idle_timeout: f64) -> Sb {
             subagent_active_window_sec: 540.0,
             poll_interval_sec: 5.0,
         },
-        logs: LogsCfg { dir: logs.clone(), summary_flush_interval_sec: 15.0, session_idle_timeout_sec: idle_timeout },
+        logs: LogsCfg {
+            dir: logs.clone(),
+            summary_flush_interval_sec: 15.0,
+            session_idle_timeout_sec: idle_timeout,
+        },
     };
     let (writer, _join) = spawn_event_writer(logs.clone());
     let app = AppState::new(cfg, writer.clone()).unwrap();
     let router = proxy::router(app.clone());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    Sb { app, addr, writer, logs, _tmp: tmp }
+    Sb {
+        app,
+        addr,
+        writer,
+        logs,
+        _tmp: tmp,
+    }
 }
 
 fn body_for(session: &str) -> String {
@@ -205,7 +230,12 @@ async fn busy_sessions_are_never_retired() {
     );
 
     // Once idle, it retires as normal.
-    sb.app.lock_sessions().get_mut("sessBusy").unwrap().episode.in_progress = false;
+    sb.app
+        .lock_sessions()
+        .get_mut("sessBusy")
+        .unwrap()
+        .episode
+        .in_progress = false;
     flush::flush_once(&sb.app, f64::INFINITY, 0.0);
     assert!(!sb.app.lock_sessions().contains_key("sessBusy"));
 }
@@ -223,7 +253,11 @@ async fn status_snapshot_reports_live_session() {
     assert_eq!(snap.routes["anthropic"].requests, 1);
     assert_eq!(snap.totals.sessions_live, 1);
 
-    let s = snap.sessions.iter().find(|s| s.session_id == "sessS").unwrap();
+    let s = snap
+        .sessions
+        .iter()
+        .find(|s| s.session_id == "sessS")
+        .unwrap();
     assert_eq!(s.in_flight, 0, "request completed");
     assert_eq!(s.tokens.cache_read, 100);
     assert_eq!(s.tokens.output, 42);

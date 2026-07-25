@@ -8,7 +8,7 @@ Claude Code honors `ANTHROPIC_BASE_URL`, so switchboard is a plain loopback
 reverse proxy: **no TLS interception, no MITM.** It forwards requests
 byte-for-byte and only ever observes.
 
-## What it does today (Phase A)
+## What it does today
 
 - **Router.** Model-name rules (`claude-*` → anthropic, `*` → your NIM/OpenRouter
   upstream) pick the upstream per request.
@@ -21,10 +21,43 @@ byte-for-byte and only ever observes.
   events plus a rolling `summary.json` with the measured warming savings.
 - **Streaming passthrough.** SSE responses stream through untouched with zero added
   latency; usage is parsed off a tee, never by buffering the body.
+- **Cross-format translation.** Three client surfaces (`/v1/messages`,
+  `/v1/chat/completions`, `/v1/responses`) can each reach an upstream speaking any
+  of those formats — so Claude Code can drive an OpenAI-compatible provider, and
+  Codex or any OpenAI-shaped tool can drive an Anthropic one.
 
-Cross-provider translation (use your OpenAI/Codex sub from Claude Code and vice
-versa) and multi-account pooling for two Claude Max subscriptions are the planned
-Phase B / Phase C — see `docs`/the plan.
+Multi-account pooling for two Claude Max subscriptions, and managed subscription
+credentials, are the planned Phase C.
+
+## The one invariant
+
+**switchboard proxies; it does not modify.** When the client's format matches the
+upstream's, the request and response bodies are forwarded *byte-for-byte* — never
+re-serialized. That is what keeps prompt caching working and preserves every
+provider-specific field switchboard doesn't model (`cache_control` breakpoints,
+server tools, `container` reuse, beta flags). Two integration tests assert this
+byte-identity directly.
+
+Translation happens **only** when the formats differ, and is lossless for
+everything both formats can express: system prompts, multi-part content, images,
+tool definitions, tool calls and results, reasoning, stop reasons, and usage. The
+one deliberate rewrite is the configured model alias.
+
+### Known translation limits
+
+Crossing formats cannot preserve what the target format has no way to say:
+
+| Dropped when crossing | Why |
+|---|---|
+| Anthropic `cache_control` breakpoints | No OpenAI equivalent; prompt caching is provider-managed there |
+| Anthropic server tools (`web_search`, `code_execution`) | Executed provider-side; not expressible as an OpenAI function |
+| `thinking` block signatures | Anthropic-specific replay token |
+| `stop_sequences` → Responses API | No equivalent field |
+| Provider auth/version headers (`x-api-key`, `anthropic-*`, `openai-*`) | Stripped so one provider's credential never reaches another; `authorization: Bearer` is kept as the cross-provider channel |
+
+A crossing request also needs a credential the *target* accepts. Until Phase C
+manages that, supply it via `authorization: Bearer` (or point at an upstream that
+doesn't require auth, like a local NIM proxy).
 
 ## Build
 
@@ -43,10 +76,16 @@ listen = "127.0.0.1:4141"          # loopback only
 
 [routes.anthropic]
 base_url = "https://api.anthropic.com"
-warm = true                         # cache warming (Anthropic only)
+format = "anthropic"                # anthropic | openai.chat | openai.responses
+warm = true                         # cache warming (Anthropic format only)
 
 [routes.nim]
 base_url = "http://localhost:3000"    # any OpenAI-compatible upstream
+format = "openai.chat"
+
+# Optional per-route model aliases — the one sanctioned body rewrite.
+[routes.nim.models]
+"claude-sonnet-5" = "gpt-5"
 
 # Ordered, first match wins. The final rule MUST be "*".
 [[rules]]
@@ -89,6 +128,7 @@ Flags: `--config <path>`, `--listen <addr>` (loopback only), `--no-warm`.
 ```sh
 switchboard status                  # live JSON: sessions, in-flight, warms, tokens
 switchboard stats                   # aggregate savings table across all sessions
+curl localhost:4141/v1/models       # every model switchboard can route
 ```
 
 `GET http://127.0.0.1:4141/status` returns the same snapshot as JSON.

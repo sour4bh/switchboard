@@ -5,14 +5,14 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use axum::Router;
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::response::Response;
-use axum::Router;
 use bytes::Bytes;
 use futures::StreamExt;
-use http::header::HeaderMap;
 use http::HeaderValue;
+use http::header::HeaderMap;
 use parking_lot::Mutex;
 
 use switchboard::config::{Config, Glob, LogsCfg, Route, Rule, WarmingCfg};
@@ -67,8 +67,10 @@ async fn mock_handler(State(log): State<Log>, req: Request) -> Response {
     });
 
     let mut resp = Response::new(Body::from_stream(stream));
-    resp.headers_mut()
-        .insert("content-type", HeaderValue::from_static("text/event-stream"));
+    resp.headers_mut().insert(
+        "content-type",
+        HeaderValue::from_static("text/event-stream"),
+    );
     // A hop-by-hop header the proxy MUST strip before returning to the client.
     resp.headers_mut()
         .insert("connection", HeaderValue::from_static("keep-alive"));
@@ -91,6 +93,7 @@ fn test_config(upstream_base: &str, listen: SocketAddr) -> Config {
         Route {
             base_url: upstream_base.trim_end_matches('/').to_string(),
             warm: false,
+            ..Default::default()
         },
     );
     Config {
@@ -208,5 +211,10 @@ async fn unreachable_upstream_yields_502_json() {
     let json: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(json["type"], "error");
     assert_eq!(json["error"]["type"], "api_error");
-    assert!(json["error"]["message"].as_str().unwrap().contains("upstream"));
+    assert!(
+        json["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("upstream")
+    );
 }

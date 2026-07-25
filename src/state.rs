@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Duration, SystemTime};
 
 use http::HeaderMap;
@@ -9,7 +9,7 @@ use parking_lot::{Mutex, MutexGuard};
 use serde_json::Value;
 
 use crate::config::Config;
-use crate::eventlog::{read_summary, Event, EventRecord, EventWriterHandle, SummaryJson};
+use crate::eventlog::{Event, EventRecord, EventWriterHandle, SummaryJson, read_summary};
 use crate::lineage::LineageId;
 use crate::usage::Usage;
 
@@ -411,7 +411,9 @@ impl AppState {
         });
         let new_session = entry.seen_lineages.is_empty();
         let new_lineage = !entry.seen_lineages.contains(lineage);
-        entry.state.on_request(lineage.clone(), body, headers, route, now);
+        entry
+            .state
+            .on_request(lineage.clone(), body, headers, route, now);
         if new_lineage {
             entry.seen_lineages.insert(lineage.clone());
         }
@@ -523,7 +525,9 @@ impl AppState {
             lineage_id: lineage.clone(),
             event,
         };
-        self.0.writer.append(session_id.to_string(), record.to_line());
+        self.0
+            .writer
+            .append(session_id.to_string(), record.to_line());
     }
 }
 
@@ -545,22 +549,55 @@ mod tests {
     fn main_lineage_is_earliest_tool_bearing() {
         let mut s = SessionState::new("s".into());
         // A subagent (tools) at t=1, main (tools) at t=0.5, a tool-less lineage at t=0.
-        s.on_request(LineageId::from_request_body(&json!({"model":"x"})), body("x", false), HeaderMap::new(), "r", 0.0);
-        let main_id = LineageId::from_request_body(&json!({"model":"main","tools":[{"name":"Read"}]}));
-        s.on_request(main_id.clone(), body("main", true), HeaderMap::new(), "r", 0.5);
-        s.on_request(LineageId::from_request_body(&json!({"model":"sub","tools":[{"name":"Read"}]})), body("sub", true), HeaderMap::new(), "r", 1.0);
+        s.on_request(
+            LineageId::from_request_body(&json!({"model":"x"})),
+            body("x", false),
+            HeaderMap::new(),
+            "r",
+            0.0,
+        );
+        let main_id =
+            LineageId::from_request_body(&json!({"model":"main","tools":[{"name":"Read"}]}));
+        s.on_request(
+            main_id.clone(),
+            body("main", true),
+            HeaderMap::new(),
+            "r",
+            0.5,
+        );
+        s.on_request(
+            LineageId::from_request_body(&json!({"model":"sub","tools":[{"name":"Read"}]})),
+            body("sub", true),
+            HeaderMap::new(),
+            "r",
+            1.0,
+        );
         assert_eq!(s.main_lineage_id().unwrap(), main_id);
     }
 
     #[test]
     fn idle_and_subagent_active_transitions() {
         let mut s = SessionState::new("s".into());
-        let main_id = LineageId::from_request_body(&json!({"model":"main","tools":[{"name":"Read"}]}));
-        let sub_id = LineageId::from_request_body(&json!({"model":"sub","tools":[{"name":"Read"}]}));
+        let main_id =
+            LineageId::from_request_body(&json!({"model":"main","tools":[{"name":"Read"}]}));
+        let sub_id =
+            LineageId::from_request_body(&json!({"model":"sub","tools":[{"name":"Read"}]}));
 
-        s.on_request(main_id.clone(), body("main", true), HeaderMap::new(), "r", 0.0);
+        s.on_request(
+            main_id.clone(),
+            body("main", true),
+            HeaderMap::new(),
+            "r",
+            0.0,
+        );
         s.on_response(&main_id, 1.0); // main done at t=1
-        s.on_request(sub_id.clone(), body("sub", true), HeaderMap::new(), "r", 2.0); // sub in flight
+        s.on_request(
+            sub_id.clone(),
+            body("sub", true),
+            HeaderMap::new(),
+            "r",
+            2.0,
+        ); // sub in flight
 
         // At t=300, main idle for 299s (>=270), subagent still in flight.
         assert!(s.is_main_idle(300.0, 270.0));
@@ -587,10 +624,32 @@ mod tests {
         let l = LineageId::empty();
         let _ = &l;
         // Fire two warms, second banks 1000 cache_read as the at-risk prefix.
-        a.observe(&Event::WarmFired { cycle: 1, idle_for_sec: 0.0, subagent_active: true });
-        a.observe(&Event::WarmResult { cycle: 1, usage: Usage { cache_read: 900, ..Default::default() }, ttl_refreshed: true });
-        a.observe(&Event::WarmFired { cycle: 2, idle_for_sec: 0.0, subagent_active: true });
-        a.observe(&Event::WarmResult { cycle: 2, usage: Usage { cache_read: 1000, ..Default::default() }, ttl_refreshed: true });
+        a.observe(&Event::WarmFired {
+            cycle: 1,
+            idle_for_sec: 0.0,
+            subagent_active: true,
+        });
+        a.observe(&Event::WarmResult {
+            cycle: 1,
+            usage: Usage {
+                cache_read: 900,
+                ..Default::default()
+            },
+            ttl_refreshed: true,
+        });
+        a.observe(&Event::WarmFired {
+            cycle: 2,
+            idle_for_sec: 0.0,
+            subagent_active: true,
+        });
+        a.observe(&Event::WarmResult {
+            cycle: 2,
+            usage: Usage {
+                cache_read: 1000,
+                ..Default::default()
+            },
+            ttl_refreshed: true,
+        });
         // Resume converts the last prefix (1000) into an avoided rewrite.
         a.observe(&Event::ResumeDetected);
         let s = a.to_json();

@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use crate::eventlog::Event;
-use crate::state::{unix_now, AppState, FlushAction};
+use crate::state::{AppState, FlushAction, unix_now};
 
 /// Apply a batch of flush actions: emit any session_end events, then write each
 /// session's summary atomically through the writer thread. Must run outside the

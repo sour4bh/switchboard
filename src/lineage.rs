@@ -52,10 +52,7 @@ impl LineageId {
 pub fn extract_session_id(body: &Value) -> Option<String> {
     let user_id = body.get("metadata")?.get("user_id")?.as_str()?;
     let decoded: Value = serde_json::from_str(user_id).ok()?;
-    decoded
-        .get("session_id")?
-        .as_str()
-        .map(str::to_string)
+    decoded.get("session_id")?.as_str().map(str::to_string)
 }
 
 /// Flatten the `system` field to a single string: a bare string is itself; a list
@@ -88,7 +85,10 @@ mod tests {
             "tools": [{"name": "Bash"}, {"name": "Read"}],
             "system": "you are helpful",
         });
-        assert_eq!(LineageId::from_request_body(&a), LineageId::from_request_body(&b));
+        assert_eq!(
+            LineageId::from_request_body(&a),
+            LineageId::from_request_body(&b)
+        );
     }
 
     #[test]
@@ -138,8 +138,14 @@ mod tests {
     fn session_id_none_on_any_missing_or_malformed_layer() {
         assert_eq!(extract_session_id(&json!({})), None);
         assert_eq!(extract_session_id(&json!({"metadata": {}})), None);
-        assert_eq!(extract_session_id(&json!({"metadata": {"user_id": 5}})), None);
-        assert_eq!(extract_session_id(&json!({"metadata": {"user_id": "not json"}})), None);
+        assert_eq!(
+            extract_session_id(&json!({"metadata": {"user_id": 5}})),
+            None
+        );
+        assert_eq!(
+            extract_session_id(&json!({"metadata": {"user_id": "not json"}})),
+            None
+        );
         assert_eq!(
             extract_session_id(&json!({"metadata": {"user_id": "{\"no_session\": 1}"}})),
             None

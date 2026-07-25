@@ -8,23 +8,23 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::Json;
+use axum::Router;
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::response::Response;
 use axum::routing::any;
-use axum::Json;
-use axum::Router;
 use bytes::Bytes;
 use http::header::{HeaderMap, HeaderValue};
 use parking_lot::Mutex;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use switchboard::config::{Config, Glob, LogsCfg, Route, Rule, WarmingCfg};
-use switchboard::eventlog::{spawn_event_writer, EventWriterHandle};
+use switchboard::eventlog::{EventWriterHandle, spawn_event_writer};
 use switchboard::proxy;
 use switchboard::state::AppState;
-use switchboard::warmer::{send_warm, WarmJob};
+use switchboard::warmer::{WarmJob, send_warm};
 
 #[derive(Default, Clone)]
 struct Captured {
@@ -79,7 +79,10 @@ async fn warm_request_is_shaped_and_sent_direct_with_replayed_headers() {
     // content-length already stripped at capture; auth + content-type present.
     let mut headers = HeaderMap::new();
     headers.insert("x-api-key", HeaderValue::from_static("sk-live"));
-    headers.insert("anthropic-beta", HeaderValue::from_static("oauth-2025-04-20"));
+    headers.insert(
+        "anthropic-beta",
+        HeaderValue::from_static("oauth-2025-04-20"),
+    );
     headers.insert("content-type", HeaderValue::from_static("application/json"));
 
     let job = WarmJob {
@@ -160,20 +163,29 @@ async fn e2e_mock_handler(State(st): State<E2eState>, req: Request) -> Response 
             if i >= frames.len() {
                 return None;
             }
-            Some((Ok::<Bytes, std::io::Error>(Bytes::from_static(frames[i].as_bytes())), i + 1))
+            Some((
+                Ok::<Bytes, std::io::Error>(Bytes::from_static(frames[i].as_bytes())),
+                i + 1,
+            ))
         }
     });
     let mut resp = Response::new(Body::from_stream(stream));
-    resp.headers_mut()
-        .insert("content-type", HeaderValue::from_static("text/event-stream"));
+    resp.headers_mut().insert(
+        "content-type",
+        HeaderValue::from_static("text/event-stream"),
+    );
     resp
 }
 
 use axum::response::IntoResponse;
 
 async fn spawn_e2e_mock() -> (SocketAddr, E2eState) {
-    let st = E2eState { warms: Arc::new(Mutex::new(Vec::new())) };
-    let router = Router::new().fallback(e2e_mock_handler).with_state(st.clone());
+    let st = E2eState {
+        warms: Arc::new(Mutex::new(Vec::new())),
+    };
+    let router = Router::new()
+        .fallback(e2e_mock_handler)
+        .with_state(st.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -194,11 +206,21 @@ async fn spawn_switchboard_warm(upstream: SocketAddr) -> Sb {
     let addr = listener.local_addr().unwrap();
 
     let mut routes = BTreeMap::new();
-    routes.insert("anthropic".to_string(), Route { base_url: format!("http://{upstream}"), warm: true });
+    routes.insert(
+        "anthropic".to_string(),
+        Route {
+            base_url: format!("http://{upstream}"),
+            warm: true,
+            ..Default::default()
+        },
+    );
     let cfg = Config {
         listen: addr,
         routes,
-        rules: vec![Rule { pattern: Glob::new("*"), route: "anthropic".to_string() }],
+        rules: vec![Rule {
+            pattern: Glob::new("*"),
+            route: "anthropic".to_string(),
+        }],
         warming: WarmingCfg {
             enabled: true,
             idle_threshold_sec: 0.0,
@@ -207,14 +229,23 @@ async fn spawn_switchboard_warm(upstream: SocketAddr) -> Sb {
             subagent_active_window_sec: 999.0,
             poll_interval_sec: 0.05,
         },
-        logs: LogsCfg { dir: logs.clone(), summary_flush_interval_sec: 15.0, session_idle_timeout_sec: 1800.0 },
+        logs: LogsCfg {
+            dir: logs.clone(),
+            summary_flush_interval_sec: 15.0,
+            session_idle_timeout_sec: 1800.0,
+        },
     };
     let (writer, _join) = spawn_event_writer(logs.clone());
     let app = AppState::new(cfg, writer.clone()).unwrap();
     tokio::spawn(switchboard::warmer::run(app.clone()));
     let router = proxy::router(app);
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    Sb { addr, writer, logs, _tmp: tmp }
+    Sb {
+        addr,
+        writer,
+        logs,
+        _tmp: tmp,
+    }
 }
 
 fn observed_body(session: &str, system: &str, tool: &str) -> String {
@@ -268,7 +299,14 @@ async fn live_warmer_fires_when_main_idle_with_active_subagent() {
     // Events record the warm.
     sb.writer.barrier().await;
     let text = std::fs::read_to_string(sb.logs.join("sessW").join("events.jsonl")).unwrap();
-    let kinds: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let kinds: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
     assert!(kinds.iter().any(|e| e["event"] == "warm_fired"));
-    assert!(kinds.iter().any(|e| e["event"] == "warm_result" && e["usage"]["cache_read"] == 5000));
+    assert!(
+        kinds
+            .iter()
+            .any(|e| e["event"] == "warm_result" && e["usage"]["cache_read"] == 5000)
+    );
 }

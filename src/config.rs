@@ -25,6 +25,74 @@ pub struct Route {
     pub base_url: String,
     /// Whether to warm this route's main-lineage cache. Only meaningful for Anthropic.
     pub warm: bool,
+    /// The wire format this upstream speaks. When it equals the ingress format,
+    /// the request body is forwarded byte-for-byte; otherwise it is translated.
+    pub format: WireFormat,
+    /// Model-name rewrites applied on the way out, e.g. `claude-sonnet-5 = "gpt-5"`.
+    /// This is the ONE sanctioned body rewrite — everything else is preserved.
+    pub models: BTreeMap<String, String>,
+}
+
+impl Route {
+    /// The upstream model name for an incoming model, after alias mapping.
+    /// Unmapped names pass through unchanged.
+    pub fn map_model<'a>(&'a self, model: &'a str) -> &'a str {
+        self.models.get(model).map(String::as_str).unwrap_or(model)
+    }
+}
+
+/// Defaults matching the on-disk defaults, so callers constructing a Route
+/// literally (tests, embedders) can `..Default::default()` the rest and stay
+/// source-compatible as fields are added.
+impl Default for Route {
+    fn default() -> Route {
+        Route {
+            base_url: String::new(),
+            warm: false,
+            format: WireFormat::Anthropic,
+            models: BTreeMap::new(),
+        }
+    }
+}
+
+/// A supported LLM wire format. Ingress surfaces and egress routes are both
+/// tagged with one; a matching pair means byte-verbatim passthrough.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireFormat {
+    /// Anthropic Messages API (`/v1/messages`).
+    Anthropic,
+    /// OpenAI Chat Completions (`/v1/chat/completions`).
+    OpenaiChat,
+    /// OpenAI Responses API (`/v1/responses`) — Codex CLI's native surface.
+    OpenaiResponses,
+}
+
+impl WireFormat {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            WireFormat::Anthropic => "anthropic",
+            WireFormat::OpenaiChat => "openai.chat",
+            WireFormat::OpenaiResponses => "openai.responses",
+        }
+    }
+
+    fn parse(s: &str) -> Option<WireFormat> {
+        match s {
+            "anthropic" => Some(WireFormat::Anthropic),
+            "openai.chat" => Some(WireFormat::OpenaiChat),
+            "openai.responses" => Some(WireFormat::OpenaiResponses),
+            _ => None,
+        }
+    }
+
+    /// The request path this format's chat endpoint lives at.
+    pub fn endpoint_path(&self) -> &'static str {
+        match self {
+            WireFormat::Anthropic => "/v1/messages",
+            WireFormat::OpenaiChat => "/v1/chat/completions",
+            WireFormat::OpenaiResponses => "/v1/responses",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -148,10 +216,16 @@ listen = "127.0.0.1:4141"        # loopback only
 
 [routes.anthropic]
 base_url = "https://api.anthropic.com"
-warm = true                       # cache warming (Anthropic only)
+format = "anthropic"              # anthropic | openai.chat | openai.responses
+warm = true                       # cache warming (Anthropic format only)
 
 [routes.nim]
 base_url = "http://localhost:3000"  # warm defaults to false
+format = "openai.chat"
+
+# Optional per-route model aliases — the one sanctioned body rewrite.
+# [routes.nim.models]
+# "claude-sonnet-5" = "gpt-5"
 
 # Ordered, first match wins. The final rule MUST be "*".
 [[rules]]
@@ -216,6 +290,15 @@ struct RawRoute {
     base_url: String,
     #[serde(default)]
     warm: bool,
+    /// Defaults to "anthropic" — the format switchboard was built around.
+    #[serde(default = "default_format")]
+    format: String,
+    #[serde(default)]
+    models: BTreeMap<String, String>,
+}
+
+fn default_format() -> String {
+    "anthropic".to_string()
 }
 
 #[derive(Debug, Deserialize)]
@@ -316,15 +399,37 @@ impl RawConfig {
         }
         let mut routes: BTreeMap<String, Route> = BTreeMap::new();
         for (name, raw) in &self.routes {
+            let format = match WireFormat::parse(&raw.format) {
+                Some(f) => Some(f),
+                None => {
+                    errors.push(format!(
+                        "route \"{name}\": unknown format \"{}\" (expected anthropic, openai.chat, or openai.responses)",
+                        raw.format
+                    ));
+                    None
+                }
+            };
+            // The warm request is an Anthropic Messages body sent straight to the
+            // upstream, so warming a non-Anthropic route would post a body the
+            // upstream cannot parse.
+            if raw.warm && format.is_some_and(|f| f != WireFormat::Anthropic) {
+                errors.push(format!(
+                    "route \"{name}\": warm = true requires format = \"anthropic\" (cache warming replays an Anthropic Messages request)"
+                ));
+            }
             match Url::parse(&raw.base_url) {
                 Ok(url) if matches!(url.scheme(), "http" | "https") => {
-                    routes.insert(
-                        name.clone(),
-                        Route {
-                            base_url: raw.base_url.trim_end_matches('/').to_string(),
-                            warm: raw.warm,
-                        },
-                    );
+                    if let Some(format) = format {
+                        routes.insert(
+                            name.clone(),
+                            Route {
+                                base_url: raw.base_url.trim_end_matches('/').to_string(),
+                                warm: raw.warm,
+                                format,
+                                models: raw.models.clone(),
+                            },
+                        );
+                    }
                 }
                 Ok(url) => errors.push(format!(
                     "route \"{name}\": base_url scheme must be http or https, got \"{}\"",
@@ -337,7 +442,8 @@ impl RawConfig {
         // rules: non-empty, every route reference resolves, and the LAST rule is "*"
         // (guarantees totality and forbids dead rules after a catch-all).
         if self.rules.is_empty() {
-            errors.push("no [[rules]] defined; at least a terminal '*' rule is required".to_string());
+            errors
+                .push("no [[rules]] defined; at least a terminal '*' rule is required".to_string());
         } else {
             for (i, rule) in self.rules.iter().enumerate() {
                 if !self.routes.contains_key(&rule.route) {
@@ -457,7 +563,10 @@ mod tests {
         let cfg = load(&path).unwrap();
         assert_eq!(cfg.listen.to_string(), "127.0.0.1:4141");
         // trailing slash normalized away
-        assert_eq!(cfg.routes["anthropic"].base_url.as_str(), "https://api.anthropic.com");
+        assert_eq!(
+            cfg.routes["anthropic"].base_url.as_str(),
+            "https://api.anthropic.com"
+        );
         assert!(cfg.routes["anthropic"].warm);
         assert!(!cfg.routes["nim"].warm);
         // warming defaults applied
@@ -598,5 +707,88 @@ mod tests {
     fn sample_config_is_valid() {
         let (_d, path) = write_cfg(SAMPLE_CONFIG);
         load(&path).unwrap();
+    }
+
+    #[test]
+    fn format_defaults_to_anthropic_and_parses_variants() {
+        let text = r#"
+            [routes.a]
+            base_url = "https://api.anthropic.com"
+            [routes.b]
+            base_url = "http://x:1/"
+            format = "openai.chat"
+            [routes.c]
+            base_url = "http://y:2"
+            format = "openai.responses"
+            [[rules]]
+            model = "*"
+            route = "a"
+        "#;
+        let (_d, path) = write_cfg(text);
+        let cfg = load(&path).unwrap();
+        assert_eq!(cfg.routes["a"].format, WireFormat::Anthropic);
+        assert_eq!(cfg.routes["b"].format, WireFormat::OpenaiChat);
+        assert_eq!(cfg.routes["c"].format, WireFormat::OpenaiResponses);
+    }
+
+    #[test]
+    fn rejects_unknown_format() {
+        let text = r#"
+            [routes.a]
+            base_url = "https://api.anthropic.com"
+            format = "gemini"
+            [[rules]]
+            model = "*"
+            route = "a"
+        "#;
+        let (_d, path) = write_cfg(text);
+        let err = load(&path).unwrap_err();
+        assert!(err.to_string().contains("unknown format"));
+    }
+
+    #[test]
+    fn rejects_warming_a_non_anthropic_route() {
+        let text = r#"
+            [routes.a]
+            base_url = "http://x:1"
+            format = "openai.chat"
+            warm = true
+            [[rules]]
+            model = "*"
+            route = "a"
+        "#;
+        let (_d, path) = write_cfg(text);
+        let err = load(&path).unwrap_err();
+        assert!(err.to_string().contains("warm = true requires"));
+    }
+
+    #[test]
+    fn model_aliases_map_only_listed_names() {
+        let text = r#"
+            [routes.nim]
+            base_url = "http://x:1"
+            format = "openai.chat"
+            [routes.nim.models]
+            "claude-sonnet-5" = "gpt-5"
+            [[rules]]
+            model = "*"
+            route = "nim"
+        "#;
+        let (_d, path) = write_cfg(text);
+        let cfg = load(&path).unwrap();
+        let route = &cfg.routes["nim"];
+        assert_eq!(route.map_model("claude-sonnet-5"), "gpt-5");
+        assert_eq!(route.map_model("claude-opus-5"), "claude-opus-5");
+    }
+
+    #[test]
+    fn wire_format_endpoints_and_names() {
+        assert_eq!(WireFormat::Anthropic.endpoint_path(), "/v1/messages");
+        assert_eq!(
+            WireFormat::OpenaiChat.endpoint_path(),
+            "/v1/chat/completions"
+        );
+        assert_eq!(WireFormat::OpenaiResponses.endpoint_path(), "/v1/responses");
+        assert_eq!(WireFormat::OpenaiChat.as_str(), "openai.chat");
     }
 }

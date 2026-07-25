@@ -6,7 +6,7 @@ use futures::Stream;
 
 use crate::eventlog::Event;
 use crate::lineage::LineageId;
-use crate::state::{unix_now, AppState};
+use crate::state::{AppState, unix_now};
 use crate::usage::UsageParser;
 
 /// Records the completion of one observed response: decrements in_flight and
@@ -28,11 +28,14 @@ impl Finalizer {
         }
     }
 
-    fn complete(self, usage: Option<crate::usage::Usage>) {
+    /// Record the response's completion. Called by the passthrough tee and by
+    /// the translating body, both exactly once per request.
+    pub(crate) fn complete(self, usage: Option<crate::usage::Usage>) {
         let now = unix_now();
         // Always decrement in_flight first; a leak here permanently poisons the
         // warm logic (fakes idle/active).
-        self.app.observe_response(&self.session_id, &self.lineage, now);
+        self.app
+            .observe_response(&self.session_id, &self.lineage, now);
         if let Some(usage) = usage {
             self.app
                 .emit(&self.session_id, &self.lineage, Event::Usage { usage });
@@ -125,7 +128,7 @@ mod tests {
             "up".into(),
             Route {
                 base_url: "http://upstream.invalid".into(),
-                warm: false,
+                ..Default::default()
             },
         );
         let cfg = Config {
@@ -159,7 +162,14 @@ mod tests {
         let sid = "sess-drop";
         let body = Arc::new(json!({"model": "m", "tools": [{"name": "Read"}]}));
         let lineage = LineageId::from_request_body(&body);
-        app.observe_request(sid, &lineage, body, http::HeaderMap::new(), "up", unix_now());
+        app.observe_request(
+            sid,
+            &lineage,
+            body,
+            http::HeaderMap::new(),
+            "up",
+            unix_now(),
+        );
 
         // A stream that yields message_start (input/cache usage, no output yet) then
         // hangs forever — modelling a client that disconnects mid-response.

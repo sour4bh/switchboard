@@ -14,19 +14,41 @@ use crate::usage::Usage;
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
-    SessionStart { session_id: String },
+    SessionStart {
+        session_id: String,
+    },
     SessionEnd,
-    LineageSeen { has_tools: bool },
-    Usage { usage: Usage },
-    WarmFired { cycle: u32, idle_for_sec: f64, subagent_active: bool },
-    WarmResult { cycle: u32, usage: Usage, ttl_refreshed: bool },
-    WarmError { cycle: u32, error: String },
-    CapReached { cycle: u32 },
+    LineageSeen {
+        has_tools: bool,
+    },
+    Usage {
+        usage: Usage,
+    },
+    WarmFired {
+        cycle: u32,
+        idle_for_sec: f64,
+        subagent_active: bool,
+    },
+    WarmResult {
+        cycle: u32,
+        usage: Usage,
+        ttl_refreshed: bool,
+    },
+    WarmError {
+        cycle: u32,
+        error: String,
+    },
+    CapReached {
+        cycle: u32,
+    },
     ResumeDetected,
     /// Daemon extension: an upstream request failed before or without usage
     /// (send error, or a stream that errored/aborted). Never emitted by thermos,
     /// which relied on mitmproxy always pairing request/response hooks.
-    UpstreamError { status: Option<u16>, error: String },
+    UpstreamError {
+        status: Option<u16>,
+        error: String,
+    },
 }
 
 /// A full event log line: timestamp + lineage + the event's own fields, flattened.

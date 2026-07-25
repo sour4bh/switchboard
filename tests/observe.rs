@@ -4,16 +4,16 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use axum::Router;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::response::Response;
-use axum::Router;
 use bytes::Bytes;
 use http::HeaderValue;
 use tempfile::TempDir;
 
 use switchboard::config::{Config, Glob, LogsCfg, Route, Rule, WarmingCfg};
-use switchboard::eventlog::{spawn_event_writer, EventWriterHandle};
+use switchboard::eventlog::{EventWriterHandle, spawn_event_writer};
 use switchboard::proxy;
 use switchboard::state::AppState;
 
@@ -38,8 +38,10 @@ async fn mock_handler(_req: Request) -> Response {
         }
     });
     let mut resp = Response::new(Body::from_stream(stream));
-    resp.headers_mut()
-        .insert("content-type", HeaderValue::from_static("text/event-stream"));
+    resp.headers_mut().insert(
+        "content-type",
+        HeaderValue::from_static("text/event-stream"),
+    );
     resp
 }
 
@@ -71,6 +73,7 @@ async fn spawn_switchboard(upstream_base: String) -> Switchboard {
         Route {
             base_url: upstream_base.trim_end_matches('/').to_string(),
             warm: false,
+            ..Default::default()
         },
     );
     let cfg = Config {
@@ -219,7 +222,13 @@ async fn unreachable_upstream_records_error_not_usage() {
 
     sb.writer.barrier().await;
     let events = read_events(&sb.logs, "sessErr");
-    let kinds: Vec<&str> = events.iter().map(|e| e["event"].as_str().unwrap()).collect();
-    assert_eq!(kinds, vec!["session_start", "lineage_seen", "upstream_error"]);
+    let kinds: Vec<&str> = events
+        .iter()
+        .map(|e| e["event"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        vec!["session_start", "lineage_seen", "upstream_error"]
+    );
     assert!(events.iter().all(|e| e["event"] != "usage"));
 }

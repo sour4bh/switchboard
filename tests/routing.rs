@@ -5,12 +5,12 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use axum::response::IntoResponse;
 use axum::Router;
+use axum::response::IntoResponse;
 use tempfile::TempDir;
 
 use switchboard::config::{Config, Glob, LogsCfg, Route, Rule, WarmingCfg};
-use switchboard::eventlog::{spawn_event_writer, EventWriterHandle};
+use switchboard::eventlog::{EventWriterHandle, spawn_event_writer};
 use switchboard::proxy;
 use switchboard::state::AppState;
 
@@ -43,6 +43,7 @@ async fn spawn_switchboard(anthropic: SocketAddr, fallback: SocketAddr) -> Switc
         Route {
             base_url: format!("http://{anthropic}"),
             warm: false,
+            ..Default::default()
         },
     );
     routes.insert(
@@ -50,6 +51,7 @@ async fn spawn_switchboard(anthropic: SocketAddr, fallback: SocketAddr) -> Switc
         Route {
             base_url: format!("http://{fallback}"),
             warm: false,
+            ..Default::default()
         },
     );
     let cfg = Config {
@@ -125,9 +127,12 @@ async fn routes_by_model_name() {
         post_model(sb.addr, "/v1/messages", "gpt-5", None).await,
         "FROM_NIM"
     );
-    // No model → terminal '*' rule → nim.
+    // No model → terminal '*' rule → nim. Kept on the Anthropic surface so this
+    // stays a pure routing assertion: both routes are Anthropic-format, so the
+    // body passes through verbatim and the mock's tag is the literal response.
+    // Cross-format ingress is covered in the translation tests.
     assert_eq!(
-        post_model(sb.addr, "/v1/chat/completions", "", None).await,
+        post_model(sb.addr, "/v1/messages", "", None).await,
         "FROM_NIM"
     );
 }

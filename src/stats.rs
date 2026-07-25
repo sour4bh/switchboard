@@ -3,8 +3,8 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::eventlog::{read_summary, SummaryJson};
-use crate::state::{unix_now, AppState};
+use crate::eventlog::{SummaryJson, read_summary};
+use crate::state::{AppState, unix_now};
 use crate::usage::Usage;
 
 // ---- /status snapshot -------------------------------------------------------
@@ -48,11 +48,7 @@ pub struct Totals {
 /// Build a point-in-time snapshot of live daemon state for the /status endpoint.
 pub fn status_snapshot(app: &AppState) -> StatusSnapshot {
     let cfg = app.cfg();
-    let uptime_sec = app
-        .started_at()
-        .elapsed()
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let uptime_sec = app.started_at().elapsed().map(|d| d.as_secs()).unwrap_or(0);
     let hits: BTreeMap<String, u64> = app.route_hits().into_iter().collect();
     let routes = cfg
         .routes
@@ -88,7 +84,10 @@ pub fn status_snapshot(app: &AppState) -> StatusSnapshot {
             sessions.push(SessionStatus {
                 session_id: sid.clone(),
                 lineages: entry.state.lineage_count(),
-                main_lineage: entry.state.main_lineage_id().map(|l| l.as_str().to_string()),
+                main_lineage: entry
+                    .state
+                    .main_lineage_id()
+                    .map(|l| l.as_str().to_string()),
                 in_flight: entry.state.total_in_flight(),
                 warms_fired: summary.warms_fired,
                 episode_cycle: entry.episode.warm_count,

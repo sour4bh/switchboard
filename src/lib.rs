@@ -5,10 +5,13 @@
 pub mod config;
 pub mod eventlog;
 pub mod flush;
+pub mod format;
+pub mod ir;
 pub mod lineage;
 pub mod proxy;
 pub mod state;
 pub mod stats;
 pub mod tee;
+pub mod translate;
 pub mod usage;
 pub mod warmer;

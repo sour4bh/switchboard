@@ -5,14 +5,17 @@ use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::response::Response;
 use axum::routing::get;
 use axum::{Json, Router};
-use http::header::{HeaderMap, ACCEPT_ENCODING, CONNECTION, CONTENT_TYPE};
+use bytes::Bytes;
+use http::header::{ACCEPT_ENCODING, CONNECTION, CONTENT_TYPE, HeaderMap};
 use http::{HeaderValue, StatusCode, Uri};
 use serde_json::Value;
 
+use crate::config::WireFormat;
 use crate::eventlog::Event;
-use crate::lineage::{extract_session_id, LineageId};
-use crate::state::{unix_now, AppState};
+use crate::lineage::{LineageId, extract_session_id};
+use crate::state::{AppState, unix_now};
 use crate::tee::{Finalizer, TeeBody};
+use crate::translate::{self, TranslatingBody};
 
 /// Cap on a buffered request body. Claude Code request bodies are multi-MB
 /// (full conversation history); 64 MiB is comfortably above any real request
@@ -44,6 +47,9 @@ pub fn router(state: AppState) -> Router {
         // /status is not an Anthropic API path, so it never collides with proxied
         // traffic; explicit route wins over the fallback.
         .route("/status", get(status_handler))
+        // Served locally: the answer is switchboard's own routing table, which no
+        // single upstream can report.
+        .route("/v1/models", get(models_handler))
         // DefaultBodyLimit::disable(): axum's 2 MiB default would 413 real requests.
         // We bound the body ourselves in the handler via MAX_BODY.
         .fallback(proxy_handler)
@@ -53,6 +59,35 @@ pub fn router(state: AppState) -> Router {
 
 async fn status_handler(State(app): State<AppState>) -> Json<crate::stats::StatusSnapshot> {
     Json(crate::stats::status_snapshot(&app))
+}
+
+/// OpenAI-shaped model list: every model name switchboard can route, which is
+/// the union of the routing rules' literal patterns and the alias keys. A
+/// wildcard pattern names no specific model and is skipped.
+async fn models_handler(State(app): State<AppState>) -> Json<Value> {
+    let cfg = app.cfg();
+    let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for rule in &cfg.rules {
+        let pattern = rule.pattern.as_str();
+        if !pattern.contains('*') {
+            names.insert(pattern.to_string());
+        }
+    }
+    for route in cfg.routes.values() {
+        names.extend(route.models.keys().cloned());
+    }
+    let data: Vec<Value> = names
+        .into_iter()
+        .map(|id| {
+            let (route_name, _) = cfg.pick_route(&id);
+            serde_json::json!({
+                "id": id,
+                "object": "model",
+                "owned_by": route_name,
+            })
+        })
+        .collect();
+    Json(serde_json::json!({"object": "list", "data": data}))
 }
 
 async fn proxy_handler(State(app): State<AppState>, req: Request) -> Response {
@@ -76,7 +111,13 @@ async fn proxy_handler(State(app): State<AppState>, req: Request) -> Response {
         .map(str::to_string)
         .unwrap_or_default();
 
-    // Observe only exact /v1/messages requests that carry a session id.
+    // Which client-facing format this path speaks, if it is a chat endpoint.
+    let ingress = ingress_format(parts.uri.path());
+
+    // Observe only exact /v1/messages requests that carry a session id. Session
+    // identity comes from Anthropic's metadata.user_id, which the OpenAI surfaces
+    // have no equivalent of — so those are routed and translated but not tracked
+    // per session.
     let observed: Option<(String, LineageId)> = if parts.uri.path() == MESSAGES_PATH {
         parsed
             .as_ref()
@@ -85,19 +126,56 @@ async fn proxy_handler(State(app): State<AppState>, req: Request) -> Response {
         None
     };
 
-    // Route selection (owned copies so `route` borrow of cfg is released here).
-    let (route_name, base_url) = {
+    // Route selection (owned copies so the cfg borrow is released here).
+    let (route_name, base_url, egress, route) = {
         let (name, route) = app.cfg().pick_route(&model);
-        (name.to_string(), route.base_url.clone())
+        (
+            name.to_string(),
+            route.base_url.clone(),
+            route.format,
+            route.clone(),
+        )
     };
     app.route_hit(&route_name);
-    let url = format!("{base_url}{}", path_and_query(&parts.uri));
+
+    // Translate only when the client's format differs from the upstream's. An
+    // identity pair forwards the original bytes untouched, which is what keeps
+    // prompt caching and every provider-specific field intact.
+    let translating = match (ingress, parsed.as_ref()) {
+        (Some(ingress), Some(_)) => ingress != egress,
+        _ => false,
+    };
+
+    let (url, out_body) = if translating {
+        let ingress = ingress.expect("translating implies a known ingress format");
+        let body = parsed
+            .as_ref()
+            .expect("translating implies a parsed JSON body");
+        let (translated, path) = translate::request(ingress, &route, body);
+        (
+            format!("{base_url}{path}"),
+            Bytes::from(translated.to_string()),
+        )
+    } else {
+        (
+            format!("{base_url}{}", path_and_query(&parts.uri)),
+            body_bytes.clone(),
+        )
+    };
 
     let mut req_headers = filter_request_headers(&parts.headers);
-    if observed.is_some() {
-        // Force identity so the tee sees an uncompressed body. Unobserved requests
-        // keep whatever the client negotiated (pure passthrough).
+    if observed.is_some() || translating {
+        // Force identity so the response body can be parsed (for usage, or to
+        // re-encode it). Unobserved passthrough keeps whatever the client
+        // negotiated.
         req_headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+    }
+    if translating {
+        // The body was re-encoded, so any length the client sent is now wrong and
+        // its content-type may not match the upstream's format.
+        req_headers.remove(http::header::CONTENT_LENGTH);
+        req_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        strip_foreign_provider_headers(&mut req_headers);
     }
 
     let body_arc = parsed.map(Arc::new);
@@ -133,15 +211,23 @@ async fn proxy_handler(State(app): State<AppState>, req: Request) -> Response {
         .http()
         .request(parts.method.clone(), &url)
         .headers(req_headers)
-        .body(body_bytes)
+        .body(out_body)
         .send()
         .await;
 
     match sent {
-        Ok(resp) => match observed {
-            Some((sid, lineage)) => observed_response(&app, resp, sid, lineage),
-            None => streaming_response(resp),
-        },
+        Ok(resp) => {
+            if translating {
+                let ingress = ingress.expect("translating implies a known ingress format");
+                let streaming = parsed_stream_flag(&body_arc);
+                translated_response(&app, resp, egress, ingress, model, streaming, observed)
+            } else {
+                match observed {
+                    Some((sid, lineage)) => observed_response(&app, resp, sid, lineage),
+                    None => streaming_response(resp),
+                }
+            }
+        }
         Err(e) => {
             tracing::warn!(route = route_name, url = %url, error = %e, "upstream request failed");
             // On a pre-stream failure there is no tee to run: decrement in_flight
@@ -213,6 +299,107 @@ fn observed_response(
     *response.status_mut() = status;
     *response.headers_mut() = headers;
     response
+}
+
+/// Translated streaming response: the upstream's format in, the client's out.
+/// Headers are rebuilt rather than forwarded — the upstream's `content-length`
+/// and `content-type` describe a body we are replacing.
+fn translated_response(
+    app: &AppState,
+    resp: reqwest::Response,
+    egress: WireFormat,
+    ingress: WireFormat,
+    model: String,
+    streaming: bool,
+    observed: Option<(String, LineageId)>,
+) -> Response {
+    let status = resp.status();
+    if !status.is_success() {
+        if let Some((sid, lineage)) = &observed {
+            app.observe_response(sid, lineage, unix_now());
+            app.emit(
+                sid,
+                lineage,
+                Event::UpstreamError {
+                    status: Some(status.as_u16()),
+                    error: status
+                        .canonical_reason()
+                        .unwrap_or("upstream error")
+                        .to_string(),
+                },
+            );
+        }
+        // An error body is in the upstream's error shape, not a chat response;
+        // pass it through as-is rather than pushing it through a translator that
+        // would find no events in it.
+        return streaming_response(resp);
+    }
+
+    let fin = observed.map(|(sid, lineage)| Finalizer::new(app.clone(), sid, lineage));
+    let body = TranslatingBody::new(
+        Box::pin(resp.bytes_stream()),
+        egress,
+        ingress,
+        model,
+        streaming,
+        fin,
+    );
+
+    let mut response = Response::new(Body::from_stream(body));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        if streaming {
+            HeaderValue::from_static("text/event-stream")
+        } else {
+            HeaderValue::from_static("application/json")
+        },
+    );
+    response
+}
+
+/// Provider-scoped request headers, stripped when a request crosses formats.
+///
+/// A client speaking one provider's format sends that provider's credential and
+/// version headers. Forwarding them to a *different* provider would leak the
+/// credential to a third party (a Claude Code user's `x-api-key` reaching an
+/// OpenAI-compatible host, say) while being meaningless there. `authorization`
+/// is deliberately NOT in this list: `Bearer` is the one form both providers
+/// accept, so it stays as the cross-provider credential channel.
+const PROVIDER_SCOPED_HEADERS: &[&str] = &[
+    "x-api-key",
+    "anthropic-version",
+    "anthropic-beta",
+    "anthropic-dangerous-direct-browser-access",
+    "openai-organization",
+    "openai-project",
+    "openai-beta",
+];
+
+fn strip_foreign_provider_headers(headers: &mut HeaderMap) {
+    for name in PROVIDER_SCOPED_HEADERS {
+        headers.remove(*name);
+    }
+}
+
+/// Which client-facing wire format a request path speaks, if it is a chat
+/// endpoint. Exact matches only — `/v1/messages/count_tokens` is not a chat
+/// request and must never be translated or observed.
+fn ingress_format(path: &str) -> Option<WireFormat> {
+    match path {
+        "/v1/messages" => Some(WireFormat::Anthropic),
+        "/v1/chat/completions" => Some(WireFormat::OpenaiChat),
+        "/v1/responses" => Some(WireFormat::OpenaiResponses),
+        _ => None,
+    }
+}
+
+/// Whether the client asked for a streamed response.
+fn parsed_stream_flag(body: &Option<Arc<Value>>) -> bool {
+    body.as_ref()
+        .and_then(|v| v.get("stream"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 fn error_response(status: StatusCode, message: &str) -> Response {
