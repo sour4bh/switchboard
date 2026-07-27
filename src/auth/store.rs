@@ -336,22 +336,66 @@ pub fn import_codex(blob: &Value, account: &str) -> Option<Credential> {
     })
 }
 
+/// Claude Code's keychain service name. Several items can share it — the entry
+/// is per unix account, so a machine where `claude` has ever run under `sudo`
+/// carries a second, usually long-dead item alongside the live one.
+#[cfg(target_os = "macos")]
+const CLAUDE_CODE_SERVICE: &str = "Claude Code-credentials";
+
+/// Of several credential blobs for the same service, the one that is usable
+/// longest. `security find-generic-password` without `-a` returns whichever item
+/// the keychain yields first, which is emphatically not "the live one" — pick by
+/// expiry instead of by luck.
+///
+/// A blob with no stated expiry sorts last: an unknown expiry is a weaker claim
+/// than a known-future one, and every real Claude Code blob carries `expiresAt`.
+#[cfg(target_os = "macos")]
+fn longest_lived(blobs: Vec<Value>) -> Option<Value> {
+    blobs.into_iter().max_by(|a, b| {
+        let expiry = |v: &Value| {
+            v.get("claudeAiOauth")
+                .and_then(|o| o.get("expiresAt"))
+                .and_then(Value::as_f64)
+                .unwrap_or(f64::NEG_INFINITY)
+        };
+        expiry(a).total_cmp(&expiry(b))
+    })
+}
+
 /// Read Claude Code's credentials from the macOS keychain.
+///
+/// Reads every account's item rather than the first match, then keeps the one
+/// that lives longest — see [`longest_lived`].
 #[cfg(target_os = "macos")]
 pub fn read_claude_code_keychain() -> Option<Value> {
-    let out = std::process::Command::new("security")
-        .args([
-            "find-generic-password",
-            "-s",
-            "Claude Code-credentials",
-            "-w",
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    serde_json::from_slice(&out.stdout).ok()
+    let user = std::env::var("USER").unwrap_or_default();
+    // The current user's item is the one Claude Code maintains; `root` is the
+    // common stale leftover. The suffix-less lookup stays as a last resort so a
+    // machine with some other account layout still works.
+    let candidates: Vec<Option<&str>> = [Some(user.as_str()), Some("root"), None]
+        .into_iter()
+        .filter(|a| !matches!(a, Some("")))
+        .collect();
+
+    let blobs = candidates
+        .into_iter()
+        .filter_map(|account| {
+            let mut args = vec!["find-generic-password", "-s", CLAUDE_CODE_SERVICE];
+            if let Some(a) = account {
+                args.extend(["-a", a]);
+            }
+            args.push("-w");
+            let out = std::process::Command::new("security")
+                .args(&args)
+                .output()
+                .ok()?;
+            out.status
+                .success()
+                .then(|| serde_json::from_slice::<Value>(&out.stdout).ok())
+                .flatten()
+        })
+        .collect();
+    longest_lived(blobs)
 }
 
 /// On non-macOS, Claude Code stores credentials in a file instead.
@@ -372,6 +416,69 @@ pub fn read_codex_auth() -> Option<Value> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A Claude Code keychain blob expiring at `expires_at` (epoch millis), with
+    /// `token` as the access token so tests can tell the items apart.
+    #[cfg(target_os = "macos")]
+    fn keychain_blob(token: &str, expires_at_ms: Option<f64>) -> Value {
+        let mut oauth = json!({"accessToken": token, "subscriptionType": "max"});
+        if let Some(ms) = expires_at_ms {
+            oauth["expiresAt"] = json!(ms);
+        }
+        json!({"claudeAiOauth": oauth})
+    }
+
+    #[cfg(target_os = "macos")]
+    fn picked(blobs: Vec<Value>) -> Option<String> {
+        Some(
+            longest_lived(blobs)?["claudeAiOauth"]["accessToken"]
+                .as_str()?
+                .to_string(),
+        )
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn live_keychain_item_wins_over_a_stale_one() {
+        // The exact shape seen in the wild: a long-dead `root` item alongside
+        // the live one. Order must not matter — the keychain's is arbitrary.
+        let stale = keychain_blob("dead", Some(1_781_063_157_393.0));
+        let live = keychain_blob("live", Some(1_784_937_600_000.0));
+        assert_eq!(
+            picked(vec![stale.clone(), live.clone()]).as_deref(),
+            Some("live")
+        );
+        assert_eq!(picked(vec![live, stale]).as_deref(), Some("live"));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn all_expired_still_picks_the_newest() {
+        // Both dead: returning the less-dead one gives the clearest signal, and
+        // `accounts list` will show it as expired either way.
+        let older = keychain_blob("older", Some(1_700_000_000_000.0));
+        let newer = keychain_blob("newer", Some(1_781_063_157_393.0));
+        assert_eq!(picked(vec![newer, older]).as_deref(), Some("newer"));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn an_undated_blob_loses_to_a_dated_one_and_wins_alone() {
+        let undated = keychain_blob("undated", None);
+        let dated = keychain_blob("dated", Some(1_700_000_000_000.0));
+        assert_eq!(
+            picked(vec![undated.clone(), dated]).as_deref(),
+            Some("dated")
+        );
+        // But it is still better than nothing when it is all there is.
+        assert_eq!(picked(vec![undated]).as_deref(), Some("undated"));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn no_items_is_none() {
+        assert!(longest_lived(Vec::new()).is_none());
+    }
 
     fn oauth(account: &str, expires_at: Option<f64>) -> Credential {
         Credential {
