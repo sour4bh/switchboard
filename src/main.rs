@@ -22,6 +22,100 @@ fn main() -> ExitCode {
         Command::Stats(args) => run_stats(args),
         Command::Status(args) => run_status(args),
         Command::Accounts(args) => run_accounts(args),
+        Command::Login(args) => run_login(args),
+    }
+}
+
+/// `switchboard login <provider>` — authorize an account switchboard owns.
+///
+/// The client has no loopback redirect registered, so this is the same
+/// copy-the-code flow the official CLI uses rather than a local callback server.
+fn run_login(args: cli::LoginArgs) -> ExitCode {
+    use switchboard::auth::oauth::{self, Pkce};
+    use switchboard::auth::store;
+
+    let dir = args.dir.clone().unwrap_or_else(|| {
+        config::load(&config::default_config_path())
+            .map(|c| c.accounts.dir)
+            .unwrap_or_else(|_| store::default_auth_dir())
+    });
+
+    let (Ok(pkce), Ok(state)) = (Pkce::generate(), oauth::new_state()) else {
+        eprintln!("could not generate PKCE parameters (no system entropy?)");
+        return ExitCode::FAILURE;
+    };
+    let url = oauth::authorize_url(&pkce, &state);
+
+    println!(
+        "Authorize switchboard for the \"{}\" account:\n",
+        args.account
+    );
+    println!("  {url}\n");
+    if !args.no_browser {
+        // Best effort — the printed URL above is the real interface.
+        let _ = std::process::Command::new("open").arg(&url).status();
+    }
+    println!("Then paste the code the page shows (it looks like `code#state`):");
+    print!("code> ");
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+
+    let mut line = String::new();
+    if std::io::BufRead::read_line(&mut std::io::stdin().lock(), &mut line).is_err() {
+        eprintln!("could not read the code");
+        return ExitCode::FAILURE;
+    }
+    let Some((code, pasted_state)) = oauth::parse_pasted_code(&line) else {
+        eprintln!("no code entered; nothing stored");
+        return ExitCode::FAILURE;
+    };
+    if let Some(got) = &pasted_state
+        && *got != state
+    {
+        eprintln!("state mismatch — that code is from a different login attempt; start over");
+        return ExitCode::FAILURE;
+    }
+
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("failed to start async runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let cred = match runtime.block_on(oauth::exchange_code(
+        &code,
+        pasted_state.as_deref(),
+        &pkce,
+        &args.account,
+    )) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("login failed: {e:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match store::save(&dir, &cred) {
+        Ok(path) => {
+            println!(
+                "\nstored anthropic account \"{}\" -> {}",
+                args.account,
+                path.display()
+            );
+            if cred.refresh_token().is_none() {
+                println!(
+                    "warning: no refresh token was issued, so this credential cannot be \
+                     kept alive and will stop working when it expires"
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("failed to save credential: {e}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -323,6 +417,8 @@ fn run_accounts(args: cli::AccountsArgs) -> ExitCode {
                 account: account.clone(),
                 secret: Secret::ApiKey(key),
                 subscription: None,
+                // An API key does not expire and is never refreshed.
+                origin: store::Origin::Imported,
             };
             match store::save(&dir, &cred) {
                 Ok(path) => {

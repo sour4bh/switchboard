@@ -64,6 +64,27 @@ impl std::fmt::Debug for Secret {
     }
 }
 
+/// Where a credential came from, which decides whether switchboard may refresh it.
+///
+/// An `Imported` credential shares its refresh token with the CLI it was copied
+/// from. If the provider rotates refresh tokens on use — and we have no way to
+/// know that it does not — refreshing here would invalidate that CLI's own
+/// session, logging the user out of a tool switchboard is supposed to serve. So
+/// imported credentials are used until they expire and then left alone; only
+/// credentials from `switchboard login` (a token family nothing else holds) are
+/// ever refreshed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Origin {
+    /// Copied from another tool's credential store. Never refreshed. This is the
+    /// default precisely because it is the conservative one: a credential whose
+    /// provenance was not recorded must not be assumed safe to refresh.
+    #[default]
+    Imported,
+    /// Obtained by `switchboard login`. Safe to refresh.
+    Login,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Credential {
     pub provider: Provider,
@@ -72,6 +93,7 @@ pub struct Credential {
     pub secret: Secret,
     /// Informational, from the source CLI (e.g. "max"). Not used for routing.
     pub subscription: Option<String>,
+    pub origin: Origin,
 }
 
 impl Credential {
@@ -89,6 +111,21 @@ impl Credential {
         match &self.secret {
             Secret::OAuth { refresh, .. } => refresh.as_deref(),
             Secret::ApiKey(_) => None,
+        }
+    }
+
+    /// Whether switchboard may refresh this credential — see [`Origin`]. The
+    /// refresher must gate on this, not on merely having a refresh token.
+    pub fn is_refreshable(&self) -> bool {
+        self.origin == Origin::Login && self.refresh_token().is_some()
+    }
+
+    /// Seconds until this credential expires; `None` when it does not expire or
+    /// the expiry is unknown. Negative once expired.
+    pub fn expires_in(&self, now: f64) -> Option<f64> {
+        match &self.secret {
+            Secret::ApiKey(_) => None,
+            Secret::OAuth { expires_at, .. } => expires_at.map(|exp| exp - now),
         }
     }
 
@@ -145,6 +182,11 @@ struct StoredCredential {
     expires_at: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     subscription: Option<String>,
+    /// Absent in files written before origin was tracked. Defaulting to
+    /// `Imported` means such a credential is never refreshed — the safe reading
+    /// of "provenance unknown".
+    #[serde(default)]
+    origin: Origin,
 }
 
 impl From<&Credential> for StoredCredential {
@@ -172,6 +214,7 @@ impl From<&Credential> for StoredCredential {
             refresh_token,
             expires_at,
             subscription: c.subscription.clone(),
+            origin: c.origin,
         }
     }
 }
@@ -192,6 +235,7 @@ impl StoredCredential {
             account: self.account,
             secret,
             subscription: self.subscription,
+            origin: self.origin,
         })
     }
 }
@@ -301,6 +345,7 @@ pub fn import_claude_code(blob: &Value, account: &str) -> Option<Credential> {
             .get("subscriptionType")
             .and_then(Value::as_str)
             .map(str::to_string),
+        origin: Origin::Imported,
     })
 }
 
@@ -333,6 +378,7 @@ pub fn import_codex(blob: &Value, account: &str) -> Option<Credential> {
             .get("auth_mode")
             .and_then(Value::as_str)
             .map(str::to_string),
+        origin: Origin::Imported,
     })
 }
 
@@ -490,6 +536,7 @@ mod tests {
                 expires_at,
             },
             subscription: Some("max".into()),
+            origin: Origin::Imported,
         }
     }
 
@@ -505,6 +552,43 @@ mod tests {
     }
 
     #[test]
+    fn origin_survives_a_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cred = oauth("personal", Some(1_800_000_000.0));
+        cred.origin = Origin::Login;
+        save(dir.path(), &cred).unwrap();
+
+        let loaded = load_all(dir.path());
+        assert_eq!(loaded[0].origin, Origin::Login);
+        // A refreshable credential must still read as refreshable after a restart,
+        // or the refresher would quietly stop renewing it.
+        assert!(loaded[0].is_refreshable());
+    }
+
+    #[test]
+    fn a_credential_file_without_an_origin_is_never_refreshed() {
+        // Files written before origin existed, and any hand-edited file: absent
+        // provenance must read as Imported, so the refresher leaves it alone
+        // rather than rotating a token some other tool still depends on.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("anthropic-legacy.json"),
+            r#"{"provider":"anthropic","account":"legacy","kind":"oauth",
+                "access_token":"at","refresh_token":"rt","expires_at":1800000000.0}"#,
+        )
+        .unwrap();
+
+        let loaded = load_all(dir.path());
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].origin, Origin::Imported);
+        assert!(loaded[0].refresh_token().is_some());
+        assert!(
+            !loaded[0].is_refreshable(),
+            "must not refresh unknown origin"
+        );
+    }
+
+    #[test]
     fn api_key_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let cred = Credential {
@@ -512,6 +596,7 @@ mod tests {
             account: "key".into(),
             secret: Secret::ApiKey("sk-abc".into()),
             subscription: None,
+            origin: Origin::Imported,
         };
         save(dir.path(), &cred).unwrap();
         assert_eq!(load_all(dir.path())[0], cred);
@@ -577,6 +662,7 @@ mod tests {
                 account: "k".into(),
                 secret: Secret::ApiKey("sk".into()),
                 subscription: None,
+                origin: Origin::Imported,
             }
             .is_expired(f64::MAX)
         );
@@ -604,6 +690,7 @@ mod tests {
             account: "k".into(),
             secret: Secret::ApiKey("sk-ant-x".into()),
             subscription: None,
+            origin: Origin::Imported,
         }
         .apply_to(&mut headers);
         assert_eq!(headers.get("x-api-key").unwrap(), "sk-ant-x");
@@ -618,6 +705,7 @@ mod tests {
             account: "k".into(),
             secret: Secret::ApiKey("sk-oai".into()),
             subscription: None,
+            origin: Origin::Imported,
         }
         .apply_to(&mut headers);
         assert_eq!(headers.get(AUTHORIZATION).unwrap(), "Bearer sk-oai");

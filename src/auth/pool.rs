@@ -374,6 +374,7 @@ mod tests {
                 expires_at: None,
             },
             subscription: Some("max".into()),
+            origin: crate::auth::store::Origin::Imported,
         }
     }
 
@@ -524,6 +525,7 @@ mod tests {
                     expires_at: Some(NOW - 1.0),
                 },
                 subscription: None,
+                origin: crate::auth::store::Origin::Imported,
             }],
             PoolConfig::default(),
         );

@@ -93,6 +93,7 @@ fn oauth(account: &str, token: &str) -> Credential {
             expires_at: None,
         },
         subscription: Some("max".into()),
+        origin: switchboard::auth::store::Origin::Imported,
     }
 }
 

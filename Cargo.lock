@@ -1285,10 +1285,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64",
  "bytes",
  "clap",
  "dirs",
  "futures",
+ "getrandom 0.4.3",
  "hex",
  "http",
  "parking_lot",

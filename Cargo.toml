@@ -20,6 +20,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 sha2 = "0.10"
 hex = "0.4"
+# Both are already in the dependency graph via reqwest/rustls, so declaring them
+# direct adds no compilation. Needed for PKCE: a random verifier, base64url-encoded.
+base64 = "0.22"
+getrandom = "0.4"
 futures = "0.3"
 bytes = "1"
 http = "1"

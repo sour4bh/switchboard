@@ -21,6 +21,30 @@ pub enum Command {
     Status(StatusArgs),
     /// Manage the credentials switchboard uses on `auth = "managed"` routes.
     Accounts(AccountsArgs),
+    /// Log in to a provider, giving switchboard its own refreshable credential.
+    Login(LoginArgs),
+}
+
+#[derive(Debug, clap::Args)]
+pub struct LoginArgs {
+    /// Which provider to authorize. Only Anthropic subscriptions today.
+    #[arg(value_enum, default_value = "anthropic")]
+    pub provider: LoginProvider,
+    /// Label to store it under, e.g. "work" or "personal". Run once per
+    /// subscription, logging into a different account each time.
+    #[arg(long, default_value = "default")]
+    pub account: String,
+    /// Credential directory (default: ~/.switchboard/auth).
+    #[arg(long)]
+    pub dir: Option<PathBuf>,
+    /// Print the URL instead of opening a browser.
+    #[arg(long)]
+    pub no_browser: bool,
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum LoginProvider {
+    Anthropic,
 }
 
 #[derive(Debug, clap::Args)]
