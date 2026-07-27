@@ -127,14 +127,23 @@ margin = 0.1                        # hysteresis, so accounts don't ping-pong
 
 ## Multiple subscriptions
 
-Import the credentials you already have, then mark a route `auth = "managed"`:
+Give switchboard a credential per subscription, then mark a route
+`auth = "managed"`:
 
 ```sh
-switchboard accounts import claude-code work      # from Claude Code's store
-switchboard accounts import claude-code personal   # log in as the other account first
-switchboard accounts import codex codex            # from ~/.codex/auth.json
-switchboard accounts add anthropic ci --stdin      # or a raw API key
+switchboard login anthropic --account work       # durable: refreshed automatically
+switchboard login anthropic --account personal   # sign into the other one in the browser
+switchboard accounts add anthropic ci --stdin    # or a raw API key
 switchboard accounts list
+```
+
+To try it out without logging in, you can copy a credential from a CLI you are
+already signed into — but see the section below: those are not refreshed, so
+they stop working within hours.
+
+```sh
+switchboard accounts import claude-code work     # from Claude Code's store
+switchboard accounts import codex codex          # from ~/.codex/auth.json
 ```
 
 Credentials are stored one file per account under `~/.switchboard/auth`, mode
@@ -161,12 +170,34 @@ How accounts are chosen:
 `switchboard status` reports each account's 5h / 7d utilization, reset times, and
 how many sessions are pinned to it.
 
-### Token refresh is not implemented yet
+### Imported vs. logged-in credentials
 
-Imported OAuth credentials carry their refresh token, but switchboard does not
-refresh them. When one expires the pool skips it (and `accounts list` shows
-`expired`) — re-import from the source CLI to get a fresh one. Wiring refresh
-needs each provider's token endpoint and client id, which are not guessed here.
+Subscription access tokens last only a few hours, so a credential switchboard
+cannot renew is good for less than a workday. There are two kinds, and
+`accounts list` labels each one:
+
+| Origin | How you get it | Refreshed? |
+|---|---|---|
+| `imported` | `accounts import` — copied out of another tool's store | **No.** Used until it expires, then it is dead |
+| `login` | `switchboard login` — switchboard's own OAuth client | Yes, automatically, ahead of each expiry |
+
+Imported credentials are deliberately never refreshed. They share a refresh
+token with the CLI they were copied from, and if the provider rotates refresh
+tokens on use, renewing one here would invalidate that CLI's session — logging
+you out of a tool switchboard exists to serve. So import is a bootstrap for
+trying things out; `switchboard login` is what you run for real:
+
+```sh
+switchboard login anthropic --account work
+switchboard login anthropic --account personal   # log into the other one in the browser
+```
+
+Each login is a separate token family, which is also why adding a second
+subscription needs no logging out of anything.
+
+The flow prints a URL, you approve it, and the page shows a code you paste back
+— the same flow the official CLI uses, because this OAuth client has no loopback
+redirect registered.
 
 ## Run
 

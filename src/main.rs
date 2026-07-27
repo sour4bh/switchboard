@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use switchboard::{config, eventlog, flush, proxy, state, stats, warmer};
+use switchboard::{config, eventlog, flush, proxy, refresher, state, stats, warmer};
 
 use crate::cli::{Cli, Command};
 
@@ -183,6 +183,9 @@ async fn run(cfg: config::Config) -> anyhow::Result<()> {
         None
     };
     let flusher_handle = tokio::spawn(flush::run(app.clone()));
+    // Only does anything when the pool holds credentials from `switchboard
+    // login`; imported ones are deliberately left to expire.
+    let refresher_handle = tokio::spawn(refresher::run(app.clone()));
 
     let router = proxy::router(app.clone());
     let listener = tokio::net::TcpListener::bind(listen).await.map_err(|e| {
@@ -200,6 +203,7 @@ async fn run(cfg: config::Config) -> anyhow::Result<()> {
         handle.abort();
     }
     flusher_handle.abort();
+    refresher_handle.abort();
     flush::shutdown_flush(&app);
     writer.barrier().await;
     writer.shutdown();
@@ -261,6 +265,19 @@ fn run_status(args: cli::StatusArgs) -> ExitCode {
     }
 }
 
+/// A coarse "3h 20m" / "12m" / "expired" for a seconds-remaining count.
+fn format_duration(secs: f64) -> String {
+    if secs <= 0.0 {
+        return "expired".into();
+    }
+    let (h, m) = ((secs / 3600.0) as u64, ((secs % 3600.0) / 60.0) as u64);
+    if h > 0 {
+        format!("{h}h {m}m")
+    } else {
+        format!("{m}m")
+    }
+}
+
 /// Resolve the logs directory when not given: from the config if present, else
 /// the built-in default.
 fn default_logs_dir() -> PathBuf {
@@ -304,6 +321,12 @@ fn run_accounts(args: cli::AccountsArgs) -> ExitCode {
                                 Secret::OAuth { .. } => "oauth",
                             },
                             "subscription": c.subscription,
+                            "origin": match c.origin {
+                                store::Origin::Imported => "imported",
+                                store::Origin::Login => "login",
+                            },
+                            "refreshable": c.is_refreshable(),
+                            "expires_in_sec": c.expires_in(state::unix_now()).map(f64::round),
                             "expired": c.is_expired(state::unix_now()),
                         })
                     })
@@ -322,13 +345,16 @@ fn run_accounts(args: cli::AccountsArgs) -> ExitCode {
             // Live quota lives in the running daemon, not on disk; point at
             // /status rather than printing zeros that look like real data.
             println!(
-                "{:<10} {:<14} {:<8} {:<12} STATE",
-                "PROVIDER", "ACCOUNT", "KIND", "SUB"
+                "{:<10} {:<14} {:<8} {:<10} {:<9} {:<10} STATE",
+                "PROVIDER", "ACCOUNT", "KIND", "SUB", "ORIGIN", "EXPIRES"
             );
             let now = state::unix_now();
+            let mut any_dying = false;
             for c in &creds {
+                let expired = c.is_expired(now);
+                any_dying |= expired || (!c.is_refreshable() && c.expires_in(now).is_some());
                 println!(
-                    "{:<10} {:<14} {:<8} {:<12} {}",
+                    "{:<10} {:<14} {:<8} {:<10} {:<9} {:<10} {}",
                     c.provider.as_str(),
                     c.account,
                     match c.secret {
@@ -336,7 +362,20 @@ fn run_accounts(args: cli::AccountsArgs) -> ExitCode {
                         Secret::OAuth { .. } => "oauth",
                     },
                     c.subscription.as_deref().unwrap_or("-"),
-                    if c.is_expired(now) { "expired" } else { "ok" },
+                    match c.origin {
+                        store::Origin::Imported => "imported",
+                        store::Origin::Login => "login",
+                    },
+                    c.expires_in(now).map_or("never".into(), format_duration),
+                    if expired { "expired" } else { "ok" },
+                );
+            }
+            if any_dying {
+                // The distinction that actually matters day to day: an imported
+                // credential dies for good in a few hours, a login one renews.
+                println!(
+                    "\nOnly `login` credentials are refreshed; imported ones expire for good.\
+                     \nMake one durable with:  switchboard login anthropic --account <label>"
                 );
             }
             println!("\nLive 5h/7d usage is tracked by the running daemon: switchboard status");
