@@ -254,8 +254,9 @@ mod tests {
         for leaked in ["container", "mcp_servers", "betas"] {
             assert!(out.get(leaked).is_none(), "{leaked} reached OpenAI");
         }
-        // The modeled fields still translate.
-        assert_eq!(out["messages"][0]["content"][0]["text"], "hi");
+        // The modeled fields still translate. Text-only content is a plain
+        // string on the OpenAI side, not an array of parts.
+        assert_eq!(out["messages"][0]["content"], "hi");
 
         // And Codex's Responses statefulness must not reach Anthropic, which
         // 400s on unknown body fields.

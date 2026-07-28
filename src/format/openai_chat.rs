@@ -244,11 +244,11 @@ pub fn render_request(req: &ChatRequest) -> Value {
     for msg in &req.messages {
         match msg.role {
             Role::Assistant => {
-                let mut parts: Vec<Value> = Vec::new();
+                let mut text = String::new();
                 let mut tool_calls: Vec<Value> = Vec::new();
                 for part in &msg.content {
                     match part {
-                        Part::Text(t) => parts.push(json!({"type": "text", "text": t})),
+                        Part::Text(t) => text.push_str(t),
                         Part::ToolCall { id, name, input } => tool_calls.push(json!({
                             "id": id,
                             "type": "function",
@@ -262,12 +262,16 @@ pub fn render_request(req: &ChatRequest) -> Value {
                 }
                 let mut m = Map::new();
                 m.insert("role".into(), json!("assistant"));
+                // A plain string, never an array of parts. Assistant `content` is
+                // `string | null` in Chat Completions, and OpenAI-compatible
+                // servers reject the array form — which is what an Anthropic
+                // client's multi-block assistant turns would otherwise become.
                 m.insert(
                     "content".into(),
-                    if parts.is_empty() {
+                    if text.is_empty() {
                         Value::Null
                     } else {
-                        Value::Array(parts)
+                        json!(text)
                     },
                 );
                 if !tool_calls.is_empty() {
@@ -281,13 +285,17 @@ pub fn render_request(req: &ChatRequest) -> Value {
                 // assistant turn), then any new user content.
                 let mut parts: Vec<Value> = Vec::new();
                 let mut results: Vec<Value> = Vec::new();
+                let mut has_image = false;
                 for part in &msg.content {
                     match part {
                         Part::Text(t) => parts.push(json!({"type": "text", "text": t})),
-                        Part::Image { media_type, source } => parts.push(json!({
-                            "type": "image_url",
-                            "image_url": {"url": render_image_url(media_type, source)},
-                        })),
+                        Part::Image { media_type, source } => {
+                            has_image = true;
+                            parts.push(json!({
+                                "type": "image_url",
+                                "image_url": {"url": render_image_url(media_type, source)},
+                            }));
+                        }
                         Part::ToolResult { id, content, .. } => results.push(json!({
                             "role": "tool",
                             "tool_call_id": id,
@@ -298,7 +306,20 @@ pub fn render_request(req: &ChatRequest) -> Value {
                 }
                 messages.extend(results);
                 if !parts.is_empty() {
-                    messages.push(json!({"role": "user", "content": parts}));
+                    // Text-only turns go as a plain string; the array form is only
+                    // needed to carry an image, and the stricter OpenAI-compatible
+                    // servers accept a string where they may refuse parts.
+                    let content = if has_image {
+                        Value::Array(parts)
+                    } else {
+                        json!(
+                            parts
+                                .iter()
+                                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                                .collect::<String>()
+                        )
+                    };
+                    messages.push(json!({"role": "user", "content": content}));
                 }
             }
         }
@@ -1195,5 +1216,61 @@ data: [DONE]\n\n";
             .map(|m| m["role"].as_str().unwrap())
             .collect();
         assert_eq!(roles, vec!["assistant", "tool", "user"]);
+    }
+
+    #[test]
+    fn text_content_renders_as_a_string_not_an_array_of_parts() {
+        // Chat Completions types assistant `content` as `string | null`, and
+        // OpenAI-compatible servers (NIM) reject the array-of-parts form. An
+        // Anthropic client's multi-block turns must therefore be flattened.
+        let mut req = ChatRequest::new("m");
+        req.messages.push(Message::user(vec![
+            Part::Text("hello ".into()),
+            Part::Text("world".into()),
+        ]));
+        req.messages.push(Message::assistant(vec![
+            Part::Text("one ".into()),
+            Part::Text("two".into()),
+        ]));
+        let out = render_request(&req);
+        assert_eq!(out["messages"][0]["content"], json!("hello world"));
+        assert_eq!(out["messages"][1]["content"], json!("one two"));
+    }
+
+    #[test]
+    fn an_assistant_turn_of_only_tool_calls_sends_null_content() {
+        // Not an empty string: OpenAI expects `null` when the turn carries no
+        // text, and some servers reject `""` alongside tool_calls.
+        let mut req = ChatRequest::new("m");
+        req.messages.push(Message::assistant(vec![Part::ToolCall {
+            id: "c1".into(),
+            name: "Read".into(),
+            input: json!({"path": "/x"}),
+        }]));
+        let out = render_request(&req);
+        assert_eq!(out["messages"][0]["content"], Value::Null);
+        assert_eq!(
+            out["messages"][0]["tool_calls"][0]["function"]["name"],
+            "Read"
+        );
+    }
+
+    #[test]
+    fn an_image_still_forces_the_parts_array() {
+        // The array form is legal for user content and is the only way to carry
+        // an image, so flattening must not apply there.
+        let mut req = ChatRequest::new("m");
+        req.messages.push(Message::user(vec![
+            Part::Text("look".into()),
+            Part::Image {
+                media_type: "image/png".into(),
+                source: ImageSource::Base64("AAAA".into()),
+            },
+        ]));
+        let out = render_request(&req);
+        let content = &out["messages"][0]["content"];
+        assert!(content.is_array(), "image turn must keep content parts");
+        assert_eq!(content[0]["text"], "look");
+        assert_eq!(content[1]["image_url"]["url"], "data:image/png;base64,AAAA");
     }
 }
