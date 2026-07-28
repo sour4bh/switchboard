@@ -159,44 +159,63 @@ pub fn credential_from_token_response(
     })
 }
 
-async fn post_token(form: Value) -> anyhow::Result<Value> {
-    // NOTE: JSON rather than form encoding. Anthropic's `/v1/` surface is JSON
-    // throughout, but this specific endpoint was not verifiable ahead of time —
-    // an unauthenticated probe rate-limits. If a live login returns 400 with a
-    // parse complaint, switch this one call to `.form(&...)`.
+/// Encode key/value pairs as an `application/x-www-form-urlencoded` body.
+///
+/// Done here rather than via reqwest's `form()`: that needs a feature this crate
+/// deliberately does not enable — the minimal feature set is what keeps
+/// auto-decompression from corrupting the passthrough tee — and [`escape`] is
+/// already right here.
+fn form_encode(params: &[(&str, &str)]) -> String {
+    params
+        .iter()
+        .map(|(k, v)| format!("{}={}", escape(k), escape(v)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// POST to the token endpoint, form-encoded.
+///
+/// RFC 6749 §4.1.3 requires token requests to be
+/// `application/x-www-form-urlencoded`; a JSON body is rejected as a malformed
+/// request. `params` is therefore a flat map of string pairs — nothing nested,
+/// or the form encoder has nothing to serialize it to.
+async fn post_token(params: &[(&str, &str)]) -> anyhow::Result<Value> {
+    let body = form_encode(params);
     let resp = reqwest::Client::new()
         .post(TOKEN_URL)
-        .json(&form)
+        .header(
+            http::header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        )
+        .body(body)
         .send()
         .await
         .context("could not reach the token endpoint")?;
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        // The body is an OAuth error document, not secret material.
+        // An OAuth error document, not secret material — show it verbatim so a
+        // failure is diagnosable instead of just "login failed".
         bail!("token endpoint returned {status}: {text}");
     }
     serde_json::from_str(&text).context("token endpoint returned a non-JSON body")
 }
 
 /// Exchange an authorization code for a credential.
-pub async fn exchange_code(
-    code: &str,
-    state: Option<&str>,
-    pkce: &Pkce,
-    account: &str,
-) -> anyhow::Result<Credential> {
-    let mut form = serde_json::json!({
-        "grant_type": "authorization_code",
-        "code": code,
-        "client_id": CLIENT_ID,
-        "redirect_uri": REDIRECT_URI,
-        "code_verifier": pkce.verifier,
-    });
-    if let Some(s) = state {
-        form["state"] = Value::String(s.to_string());
-    }
-    let body = post_token(form).await?;
+///
+/// `state` is deliberately **not** sent: it is not a token-request parameter in
+/// RFC 6749, and an unexpected field makes a strict endpoint reject the whole
+/// request. Its job is to prove the code came back from the attempt we started,
+/// which the caller checks locally before getting here.
+pub async fn exchange_code(code: &str, pkce: &Pkce, account: &str) -> anyhow::Result<Credential> {
+    let body = post_token(&[
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("client_id", CLIENT_ID),
+        ("redirect_uri", REDIRECT_URI),
+        ("code_verifier", &pkce.verifier),
+    ])
+    .await?;
     credential_from_token_response(&body, account, unix_now())
 }
 
@@ -215,11 +234,11 @@ pub async fn refresh(cred: &Credential) -> anyhow::Result<Credential> {
     let token = cred
         .refresh_token()
         .context("refreshable credential had no refresh token")?;
-    let body = post_token(serde_json::json!({
-        "grant_type": "refresh_token",
-        "refresh_token": token,
-        "client_id": CLIENT_ID,
-    }))
+    let body = post_token(&[
+        ("grant_type", "refresh_token"),
+        ("refresh_token", token),
+        ("client_id", CLIENT_ID),
+    ])
     .await?;
     let mut fresh = credential_from_token_response(&body, &cred.account, unix_now())?;
     // Some providers omit the refresh token on a refresh, meaning "keep using the
@@ -271,6 +290,21 @@ mod tests {
         assert!(url.contains(&format!("client_id={CLIENT_ID}")));
         // The API-key scope must never be requested.
         assert!(!url.contains("create_api_key"));
+    }
+
+    #[test]
+    fn form_encoding_escapes_values_and_keeps_order() {
+        // RFC 6749 requires form encoding here; a JSON body is rejected as an
+        // invalid request, which is exactly how this first failed against the
+        // live endpoint.
+        assert_eq!(
+            form_encode(&[("grant_type", "authorization_code"), ("code", "a b&c=d")]),
+            "grant_type=authorization_code&code=a%20b%26c%3Dd"
+        );
+        // A code carrying `#` or `/` must survive intact — the pasted form is
+        // `code#state`, and an unescaped separator would truncate the value.
+        assert_eq!(form_encode(&[("code", "ab#cd/ef")]), "code=ab%23cd%2Fef");
+        assert_eq!(form_encode(&[]), "");
     }
 
     #[test]

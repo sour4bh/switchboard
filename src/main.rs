@@ -85,12 +85,7 @@ fn run_login(args: cli::LoginArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let cred = match runtime.block_on(oauth::exchange_code(
-        &code,
-        pasted_state.as_deref(),
-        &pkce,
-        &args.account,
-    )) {
+    let cred = match runtime.block_on(oauth::exchange_code(&code, &pkce, &args.account)) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("login failed: {e:#}");
