@@ -1,5 +1,18 @@
 //! OAuth (PKCE) for Anthropic subscription accounts.
 //!
+//! **UNVERIFIED — this does not currently work.** The authorization step is
+//! rejected with "Invalid request format" before a token is ever requested, so
+//! the parameter contract below is wrong somewhere and no `Login` credential can
+//! be created. The module is kept because it is self-contained and inert (the
+//! refresher only touches `Login`-origin credentials, of which there are none),
+//! not because it is finished. Use `auth = "passthrough"`.
+//!
+//! Reviving this means pinning down an undocumented contract by reading a
+//! compiled binary — fragile, and it breaks whenever the official client
+//! changes. For multi-subscription switching, evaluate claude-swap's approach
+//! first: never act as an OAuth client, just swap which stored credential the
+//! official CLI reads and let it authenticate itself.
+//!
 //! switchboard runs its own OAuth client rather than living off a CLI's tokens.
 //! An imported credential shares a refresh token with the tool it came from, so
 //! refreshing it risks invalidating that tool's session (see [`Origin`]). A

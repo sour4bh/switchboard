@@ -170,34 +170,34 @@ How accounts are chosen:
 `switchboard status` reports each account's 5h / 7d utilization, reset times, and
 how many sessions are pinned to it.
 
-### Imported vs. logged-in credentials
+### ⚠️ `switchboard login` does not work — managed auth is not usable today
 
-Subscription access tokens last only a few hours, so a credential switchboard
-cannot renew is good for less than a workday. There are two kinds, and
-`accounts list` labels each one:
+**Do not rely on `auth = "managed"`.** Use the default `auth = "passthrough"`,
+where the client authenticates itself and switchboard only forwards. Everything
+else — routing, warming, observability, translation — works on passthrough.
 
-| Origin | How you get it | Refreshed? |
-|---|---|---|
-| `imported` | `accounts import` — copied out of another tool's store | **No.** Used until it expires, then it is dead |
-| `login` | `switchboard login` — switchboard's own OAuth client | Yes, automatically, ahead of each expiry |
+Two independent problems, both unsolved:
 
-Imported credentials are deliberately never refreshed. They share a refresh
-token with the CLI they were copied from, and if the provider rotates refresh
-tokens on use, renewing one here would invalidate that CLI's session — logging
-you out of a tool switchboard exists to serve. So import is a bootstrap for
-trying things out; `switchboard login` is what you run for real:
+- **Imported credentials die within hours and are never renewed.** A subscription
+  access token lasts ~5h. `accounts import` copies one out of another tool's
+  store, but switchboard deliberately never refreshes it: that refresh token is
+  shared with the CLI it came from, and rotating it could invalidate *that* CLI's
+  session. So an import is good for one short session and then dead.
+- **`switchboard login` is unverified and currently fails.** It implements a PKCE
+  flow against the subscription OAuth client, but the authorization step is
+  rejected with "Invalid request format" and the exact contract has not been
+  established. The code (`src/auth/oauth.rs`, `src/refresher.rs`) is left in
+  place, self-contained and inert — nothing refreshes unless a `login`-origin
+  credential exists, and none can be created until this works.
 
-```sh
-switchboard login anthropic --account work
-switchboard login anthropic --account personal   # log into the other one in the browser
-```
-
-Each login is a separate token family, which is also why adding a second
-subscription needs no logging out of anything.
-
-The flow prints a URL, you approve it, and the page shows a code you paste back
-— the same flow the official CLI uses, because this OAuth client has no loopback
-redirect registered.
+Pursuing it further means reverse-engineering an undocumented, unstable contract
+from a compiled binary, which is fragile and of dubious standing regardless of
+whose subscription it is. If multi-subscription switching is the goal, the
+approach worth evaluating instead is
+[claude-swap](https://github.com/realiti4/claude-swap)'s: never act as an OAuth
+client at all, and instead swap which stored credential the official CLI reads,
+letting it do its own authentication and refresh. The account pool here (quota
+windows, thresholds, strategies, hysteresis) would drive that unchanged.
 
 ## Run
 
