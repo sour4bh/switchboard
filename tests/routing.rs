@@ -119,13 +119,16 @@ async fn routes_by_model_name() {
         post_model(sb.addr, "/v1/messages", "gpt-5", None).await,
         "FROM_NIM"
     );
-    // No model → terminal '*' rule → nim. Kept on the Anthropic surface so this
-    // stays a pure routing assertion: both routes are Anthropic-format, so the
-    // body passes through verbatim and the mock's tag is the literal response.
-    // Cross-format ingress is covered in the translation tests.
+    // No model → the provider being fronted, NOT the terminal '*' rule. Claude
+    // Code makes model-less control-plane calls (`/api/hello`) against whatever
+    // base URL it was given; routing those by the catch-all sends the provider's
+    // own endpoints to the fallback upstream. Kept on the Anthropic surface so
+    // this stays a pure routing assertion: both routes are Anthropic-format, so
+    // the body passes through verbatim and the mock's tag is the literal
+    // response. Cross-format ingress is covered in the translation tests.
     assert_eq!(
         post_model(sb.addr, "/v1/messages", "", None).await,
-        "FROM_NIM"
+        "FROM_ANTHROPIC"
     );
 }
 

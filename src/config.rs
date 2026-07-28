@@ -245,6 +245,14 @@ impl Config {
     /// Select the route for a model name. Total: the terminal `*` rule (enforced at load)
     /// guarantees a match. Returns the route name and its config.
     pub fn pick_route(&self, model: &str) -> (&str, &Route) {
+        // A request with no model is not a model request at all — it is a
+        // control-plane call the client makes against the base URL it was given
+        // (Claude Code probes `/api/hello`, for one). Matching those against the
+        // terminal "*" rule sends the provider's own endpoints to whatever
+        // fallback upstream happens to be last, which is never right.
+        if model.is_empty() {
+            return self.home_route();
+        }
         for rule in &self.rules {
             if rule.pattern.matches(model) {
                 // route existence validated at load, so this lookup cannot miss.
@@ -254,6 +262,23 @@ impl Config {
         }
         // Unreachable given the terminal-rule invariant, but fail loud rather than panic-index.
         unreachable!("config has no terminal '*' rule; load() must reject that");
+    }
+
+    /// Where model-less requests go: the upstream switchboard is standing in for.
+    ///
+    /// Clients reach switchboard by having their provider base URL pointed at it,
+    /// so the right target is the route speaking that provider's format —
+    /// Anthropic, since that is the surface a base-URL override can redirect.
+    /// With no such route configured, the terminal rule is all that is left.
+    fn home_route(&self) -> (&str, &Route) {
+        self.routes
+            .iter()
+            .find(|(_, r)| r.format == WireFormat::Anthropic)
+            .map(|(n, r)| (n.as_str(), r))
+            .unwrap_or_else(|| {
+                let rule = self.rules.last().expect("load() requires a terminal rule");
+                (rule.route.as_str(), &self.routes[&rule.route])
+            })
     }
 }
 
@@ -737,7 +762,32 @@ mod tests {
         let cfg = load(&path).unwrap();
         assert_eq!(cfg.pick_route("claude-sonnet-5").0, "anthropic");
         assert_eq!(cfg.pick_route("gpt-5").0, "nim");
-        assert_eq!(cfg.pick_route("").0, "nim"); // catch-all matches empty model
+    }
+
+    #[test]
+    fn a_request_with_no_model_goes_to_the_anthropic_route() {
+        // Observed in a live soak: Claude Code probes `/api/hello`, which carries
+        // no model, and the terminal "*" rule shipped it to the NIM upstream.
+        // Provider control-plane calls belong on the provider being fronted.
+        let (_d, path) = write_cfg(VALID);
+        let cfg = load(&path).unwrap();
+        assert_eq!(cfg.pick_route("").0, "anthropic");
+    }
+
+    #[test]
+    fn with_no_anthropic_route_a_model_less_request_falls_back_to_the_terminal_rule() {
+        let text = r#"
+            listen = "127.0.0.1:4141"
+            [routes.nim]
+            base_url = "http://x:1"
+            format = "openai.chat"
+            [[rules]]
+            model = "*"
+            route = "nim"
+        "#;
+        let (_d, path) = write_cfg(text);
+        let cfg = load(&path).unwrap();
+        assert_eq!(cfg.pick_route("").0, "nim");
     }
 
     #[test]
