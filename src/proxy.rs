@@ -316,7 +316,19 @@ async fn proxy_handler(State(app): State<AppState>, req: Request) -> Response {
             }
         }
         Err(e) => {
-            tracing::warn!(route = route_name, url = %url, error = %e, "upstream request failed");
+            // reqwest's Display is just "error sending request for url (...)" — the
+            // actual cause (DNS, refused, TLS) lives in the source chain, so walk it.
+            // Without this a missing TLS backend and a downed host look identical.
+            let cause = std::iter::successors(std::error::Error::source(&e), |e| e.source())
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()
+                .join(": ");
+            let detail = if cause.is_empty() {
+                e.to_string()
+            } else {
+                format!("{e}: {cause}")
+            };
+            tracing::warn!(route = route_name, url = %url, error = %detail, "upstream request failed");
             // On a pre-stream failure there is no tee to run: decrement in_flight
             // and record the error here so warm logic isn't poisoned.
             if let Some((sid, lineage)) = &observed {
@@ -332,7 +344,7 @@ async fn proxy_handler(State(app): State<AppState>, req: Request) -> Response {
             }
             error_response(
                 StatusCode::BAD_GATEWAY,
-                &format!("upstream request failed: {e}"),
+                &format!("upstream request failed: {detail}"),
             )
         }
     }

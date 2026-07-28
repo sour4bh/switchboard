@@ -8,10 +8,15 @@ license = "MIT"
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
 axum = "0.8"
-# default-features = false is load-bearing: it drops native-tls (rustls only) AND the
-# gzip/brotli/zstd auto-decompression features. Decompression would inject accept-encoding
-# and inflate response bodies, corrupting the byte-verbatim passthrough and the usage tee.
-reqwest = { version = "0.13", default-features = false, features = ["rustls-native-certs", "stream", "json", "http2"] }
+# default-features = false is load-bearing: it drops the gzip/brotli/zstd auto-decompression
+# features. Decompression would inject accept-encoding and inflate response bodies, corrupting
+# the byte-verbatim passthrough and the usage tee.
+#
+# `rustls` is the TLS backend and is REQUIRED — without it every https:// upstream fails with
+# "error sending request". Do not swap it for `rustls-native-certs`: that is an optional
+# *dependency* of reqwest, not a feature, so naming it silently links the cert loader and no
+# TLS stack at all. `rustls` pulls rustls-platform-verifier, which uses the OS trust store.
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json", "http2"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 toml = "1"
