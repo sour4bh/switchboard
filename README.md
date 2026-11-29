@@ -178,8 +178,8 @@ cargo test --test network -- --ignored  # real HTTPS smoke test
 cargo clippy --all-targets && cargo fmt --check
 ```
 
-Contributor notes, including the module map and known traps, are in [AGENTS.md](AGENTS.md).
+Contributor notes, including the module map and known traps, are in [AGENTS.md](AGENTS.md). See [CONTRIBUTING.md](CONTRIBUTING.md) to propose a change and [SECURITY.md](SECURITY.md) to report a vulnerability.
 
 ## License
 
-MIT, as declared in `Cargo.toml`.
+MIT. See [LICENSE](LICENSE).
