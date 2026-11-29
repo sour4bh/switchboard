@@ -1,123 +1,146 @@
 # switchboard
 
-**One local proxy for Claude Code and other LLM CLIs: route every request to the right model, keep your prompt cache warm while subagents run, and see what each session costs.**
+**Claude Code's prompt cache goes cold while subagents work. switchboard keeps it warm.**
 
-Point Claude Code at `http://127.0.0.1:4141` and switchboard sits between it and your providers. It is a plain loopback reverse proxy that Claude Code reaches through `ANTHROPIC_BASE_URL`, so there is no TLS interception and no MITM. One Rust binary replaces a stack of thin single-purpose proxies.
+A local Rust proxy you put in front of Claude Code with one environment variable. Compared with running `claude` straight against the API, same-format traffic is unchanged; switchboard adds cache warming, model routing and a per-session log of what each run used.
 
-```sh
-switchboard serve
-ANTHROPIC_BASE_URL=http://127.0.0.1:4141 claude
+[Quick start](#quick-start) · [How it works](#how-it-works) · [Limits](#limits-and-status) · [Privacy](#privacy) · [Configuration](#configuration-reference) · [Contributing](CONTRIBUTING.md)
+
+[![CI](https://github.com/sour4bh/switchboard/actions/workflows/ci.yml/badge.svg)](https://github.com/sour4bh/switchboard/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Status: alpha](https://img.shields.io/badge/status-alpha-orange.svg)
+
+```
+claude ──► switchboard (127.0.0.1:4141) ──► the upstream your rules pick
+                │
+                ├─ same format: bytes forwarded untouched
+                ├─ main agent idle, subagent busy: 1-token warm keeps its cache alive
+                └─ ~/.switchboard/logs/<session>/: token counts and warm events
 ```
 
-## Why switchboard
+*Diagram, not a screenshot. Read it left to right: one hop on your machine, then your provider.*
 
-**Long agent runs waste cache.** Claude's prompt cache expires after 5 minutes. When the main agent waits on a subagent for longer than that, its next turn pays to rewrite the whole cached prefix. switchboard notices the wait and sends a tiny `max_tokens: 1` warm request that keeps the prefix alive, so the next real turn reads from cache instead.
-
-**One CLI, many upstreams.** Send `claude-*` models to Anthropic and everything else to an OpenAI-compatible endpoint such as NIM or OpenRouter, with rules you write once in a config file.
-
-**You can see what happened.** Every turn is logged per session, with a rolling summary of tokens used and tokens saved by warming.
-
-**It never gets in the way.** When the client and upstream speak the same format, bytes go through untouched. Prompt caching, `cache_control` breakpoints, server tools and beta flags all keep working, and streaming adds no latency.
-
-## Features
-
-- **Model routing.** Ordered glob rules on the model name pick the upstream for each request. First match wins, and the last rule is always `*`.
-- **Prompt-cache warming.** Detects when the main agent is blocked on a subagent and replays its last request as a 1-token warm, capped by `max_cycles` so a dead session can't keep spending. The mechanics are a port of [claude-thermos](https://github.com/izeigerman/claude-thermos).
-- **Per-session observability.** JSONL events for every `/v1/messages` turn plus an atomic `summary.json` with measured warming savings.
-- **Streaming passthrough.** SSE streams through as it arrives. Usage is read from a tee, never by buffering the body.
-- **Cross-format translation.** `/v1/messages`, `/v1/chat/completions` and `/v1/responses` clients can each reach an upstream that speaks any of the three. Claude Code can drive an OpenAI-compatible provider, and Codex or any OpenAI-shaped tool can drive an Anthropic one.
-- **Model aliases.** Map a model name per route, for example `claude-sonnet-5` to `gpt-5`. This is the only rewrite switchboard makes to a same-format request.
-- **Loopback only.** switchboard refuses to listen on a non-loopback address, and credentials never reach the logs or `/status`.
+No TLS interception, no certificate to install, no telemetry. It listens on loopback only and sends traffic nowhere but the upstreams you configure.
 
 ## Quick start
 
-You need a Rust toolchain with edition 2024 support.
+There is no published release yet, so build from source with a Rust toolchain that supports edition 2024 (CI uses 1.92).
 
 ```sh
-cargo build --release
-# binary at target/release/switchboard
+git clone https://github.com/sour4bh/switchboard && cd switchboard
+cargo install --locked --path .        # builds switchboard and puts it on your PATH
+switchboard serve                      # with no config, prints a commented sample and exits
 ```
 
-Run `switchboard serve` with no config to print a commented sample, then write `~/.switchboard/config.toml`. A minimal setup with two upstreams:
+Save this as `~/.switchboard/config.toml`. It sends every model to Anthropic and turns warming on:
 
 ```toml
-listen = "127.0.0.1:4141"
-
 [routes.anthropic]
 base_url = "https://api.anthropic.com"
 format = "anthropic"
 warm = true
 
-[routes.other]
-base_url = "http://localhost:3000"   # any OpenAI-compatible upstream
-format = "openai.chat"
-
-[[rules]]
-model = "claude-*"
-route = "anthropic"
-
 [[rules]]
 model = "*"
-route = "other"
+route = "anthropic"
 ```
 
-Start the daemon and point Claude Code at it:
+Then run Claude Code through it:
 
 ```sh
-switchboard serve
-ANTHROPIC_BASE_URL=http://127.0.0.1:4141 claude
+switchboard serve                                  # foreground; Ctrl-C flushes logs and stops
+ANTHROPIC_BASE_URL=http://127.0.0.1:4141 claude    # in a second terminal
 ```
 
-Check it's working:
+**Verify:** send one prompt, then run `switchboard status`. Your session shows up with its lineages and token counts.
 
 ```sh
-switchboard status             # live sessions, in-flight requests, warms, tokens
-curl localhost:4141/v1/models  # every model switchboard can route
+switchboard status     # live JSON: routes, sessions, in-flight requests, warms, tokens
+switchboard stats      # per-session table: warms, cache reads, rewrites avoided, net savings
+switchboard serve --no-warm    # same proxy with warming off, to compare a run
 ```
 
-## How it stays out of the way
+To run Claude Code directly again, unset `ANTHROPIC_BASE_URL`.
 
-**switchboard proxies; it does not modify.** When the client's format matches the upstream's, request and response bodies are forwarded byte for byte and never re-serialized. That is what keeps prompt caching working and preserves every provider-specific field switchboard doesn't model (`cache_control` breakpoints, server tools, `container` reuse, beta flags). Two integration tests assert this byte identity directly.
+## Why it exists
 
-Translation happens only when the formats differ. It is lossless for everything both formats can express: system prompts, multi-part content, images, tool definitions, tool calls and results, reasoning, stop reasons and usage.
+**Long subagent runs let the main agent's cache expire.** Anthropic's prompt cache lives for 5 minutes by default. When the main agent waits longer than that on a subagent, its next turn pays to write the whole cached prefix again. switchboard notices the wait and replays the main agent's last request with `max_tokens: 1`, which reads the cache and refreshes its lifetime instead.
 
-### Known translation limits
+**Warming has a hard ceiling.** `max_cycles` (default 4) caps warms per wait, so a session that never resumes stops spending.
 
-Crossing formats can't keep what the target format has no way to say:
+**One CLI, several upstreams.** Ordered glob rules on the model name pick the upstream, for example `claude-*` to Anthropic and everything else to an OpenAI-compatible server.
 
-| Dropped when crossing | Why |
+**You can see what a session did.** Every `/v1/messages` turn is logged with its token usage, and a rolling `summary.json` totals warms and estimated savings.
+
+**It stays out of the way.** Same-format requests and responses pass through byte for byte, so `cache_control` breakpoints, server tools and beta flags keep working, and streams arrive as the upstream sends them.
+
+## How it works
+
+switchboard is a reverse proxy on `127.0.0.1:4141`. It reads each request's `model` to pick a route, then either forwards the original bytes (client and upstream speak the same format) or translates between the Anthropic Messages, OpenAI Chat Completions and OpenAI Responses formats. Requests with no model, such as Claude Code's `/api/hello` probe, go to your Anthropic-format route.
+
+For warming, it groups each Claude Code session's requests into lineages: requests that share a model, tool set and system prompt, the parts a cached prefix starts with. The earliest lineage with tools is the main agent; the others are subagents. Every 5 seconds the warmer checks each session. When the main agent has been idle for 270 seconds while a subagent was active in the last 540, it sends the warm straight to the same upstream with the same headers. When the main agent sends a real request again, the wait ends and its counter resets. The warming logic is a port of [claude-thermos](https://github.com/izeigerman/claude-thermos).
+
+Savings are counted in base-input-token units: each warm's cache read is weighted at 0.1, and the prefix rewrite it avoided, credited when the main agent resumes, at 1.25. `net_savings` is the difference, so it reads as input tokens saved at the base rate.
+
+## Limits and status
+
+**Alpha, version 0.1.0.** CI builds and tests on Linux. Other platforms may work but are not tested.
+
+- **Savings are unproven live.** The test suite runs against local mocks. Against the real API, passthrough caching, usage parsing and warm firing have been checked by hand. The step that credits savings, a resume after a warm, has not been observed live yet. A session that ends during a subagent run pays for its warms and gets nothing back.
+- **Warming works on Anthropic-format routes only**, and only for sessions that carry Claude Code's session id. OpenAI-format clients are routed and translated but not tracked per session.
+- **Warm state lives in memory.** Restarting switchboard forgets every session's last request, so no warm fires until the main agent sends another.
+- **Translators have fewer live miles than passthrough.** If an upstream already speaks your client's format, route it as same-format.
+- **Crossing formats drops what the target can't express.** See the table below.
+- **No total request timeout**, because a streaming turn can run for many minutes. Warm requests time out after 60 seconds.
+
+<details>
+<summary>What is dropped when a request crosses formats</summary>
+
+| Dropped | Why |
 |---|---|
-| Anthropic `cache_control` breakpoints | No OpenAI equivalent; prompt caching is provider-managed there |
-| Anthropic server tools (`web_search`, `code_execution`) | Executed provider-side; not expressible as an OpenAI function |
+| Anthropic `cache_control` breakpoints | No OpenAI equivalent; caching is provider-managed there |
+| Anthropic server tools (`web_search`, `code_execution`) | Run provider-side; not expressible as an OpenAI function |
 | `thinking` block signatures | Anthropic-specific replay token |
 | `stop_sequences` to the Responses API | No equivalent field |
-| Responses statefulness (`previous_response_id`, `store`, `truncation`) | Anthropic has no server-side response store |
-| Any other top-level field the target format doesn't define | The target provider rejects unknown fields with a `400`, so they are dropped. On a same-format round trip they are preserved exactly |
-| Provider auth and version headers (`x-api-key`, `anthropic-*`, `openai-*`) | Stripped so one provider's credential never reaches another; `authorization: Bearer` is kept as the cross-provider channel |
+| Responses state (`previous_response_id`, `store`, `truncation`) | Anthropic has no server-side response store |
+| Other top-level fields the target doesn't define | The target rejects unknown fields with a `400`; same-format traffic keeps them |
+| Provider headers (`x-api-key`, `anthropic-*`, `openai-*`) | Stripped so one provider's credential never reaches another |
 
-A crossing request also needs a credential the target accepts. switchboard forwards the client's own credential, so pass one the target accepts with `authorization: Bearer`.
+Translation carries system prompts, multi-part content, images, tool definitions, tool calls and results, reasoning, stop reasons and usage. A crossing request keeps `authorization: Bearer`, so send a credential the target accepts that way.
+
+</details>
+
+## Privacy
+
+- **Where traffic goes.** Each request goes to the upstream its rule picks, and warms go to the main agent's upstream. switchboard makes no other outbound calls.
+- **What it holds in memory.** The full request and response bodies pass through it. For each session's main agent it keeps the last request body and its headers, credential included, so it can replay a warm. That copy is never written anywhere.
+- **What it writes to disk.** Under `~/.switchboard/logs/<session_id>/`: `events.jsonl` with timestamps, the session id, an 8-character lineage hash, token counts, warm decisions and upstream error codes and messages, plus `summary.json` with the totals. No prompt or response text, and no credentials.
+- **Whose credential.** It never adds one of its own. Each request carries the credential your client sent, and switchboard refuses to listen on anything but a loopback address.
+
+Report security problems through [SECURITY.md](SECURITY.md).
 
 ## Configuration reference
 
-Every option, with defaults:
+<details>
+<summary>Every option, with defaults</summary>
 
 ```toml
 listen = "127.0.0.1:4141"          # loopback only
 
 [routes.anthropic]
 base_url = "https://api.anthropic.com"
-format = "anthropic"                # anthropic | openai.chat | openai.responses
-warm = true                         # cache warming (Anthropic format only)
+format = "anthropic"                # anthropic | openai.chat | openai.responses (default anthropic)
+warm = true                         # default false; needs format = "anthropic"
 
 [routes.other]
-base_url = "http://localhost:3000"
+base_url = "http://localhost:3000"  # any OpenAI-compatible server
 format = "openai.chat"
 
-# Optional per-route model aliases, the one sanctioned body rewrite.
+# Optional model aliases, applied when a request is translated for this route.
 [routes.other.models]
 "claude-sonnet-5" = "gpt-5"
 
-# Ordered, first match wins. The final rule MUST be "*".
+# Ordered, first match wins. Only `*` wildcards. The final rule must be "*".
 [[rules]]
 model = "claude-*"
 route = "anthropic"
@@ -126,59 +149,36 @@ route = "anthropic"
 model = "*"
 route = "other"
 
-[warming]                           # defaults shown; all optional
-idle_threshold_sec = 270
-warm_interval_sec = 270
-max_cycles = 4                      # or "auto" for unlimited
-subagent_active_window_sec = 540
+[warming]
+enabled = true
+idle_threshold_sec = 270            # main agent idle this long before a warm
+warm_interval_sec = 270             # gap between warms
+max_cycles = 4                      # warms per wait, or "auto" for no cap
+subagent_active_window_sec = 540    # a subagent counts as active this long after its last request
 poll_interval_sec = 5
 
 [logs]
 dir = "~/.switchboard/logs"
 summary_flush_interval_sec = 15
-session_idle_timeout_sec = 1800
+session_idle_timeout_sec = 1800     # idle sessions are retired after this
 ```
 
 `switchboard serve` flags: `--config <path>`, `--listen <addr>` (loopback only), `--no-warm`.
+`switchboard stats` flags: `--logs-dir <path>`, `--json`. `switchboard status` flag: `--addr <addr>`.
+`GET /status` returns the same snapshot as `switchboard status`. `GET /v1/models` lists model names that appear literally in your rules or as alias keys; wildcard patterns are not listed.
+Set `SWITCHBOARD_LOG` (for example `debug`) to change log verbosity.
 
-## Observability
+</details>
 
-```sh
-switchboard status   # live JSON snapshot: sessions, in-flight, warms, tokens
-switchboard stats    # aggregate savings table across all sessions
-```
-
-`GET http://127.0.0.1:4141/status` returns the same snapshot as JSON.
-
-Logs are written per session:
-
-```
-~/.switchboard/logs/<session_id>/
-├── events.jsonl    # every request/response and warming decision
-└── summary.json    # rolling savings rollup (atomic; safe to read anytime)
-```
-
-Savings in `summary.json` and `switchboard stats` are reported in base-input-token units, meaning token counts already weighted by their cache multiplier. Multiply `net_savings` by your model's input-token price to get dollars:
-
-```
-dollars ≈ net_savings × (input token price)
-```
-
-## Security notes
-
-- switchboard only binds loopback. It forwards bearer credentials, so it refuses non-loopback listen addresses.
-- Auth headers (`x-api-key`, OAuth `authorization` plus `anthropic-beta`) are replayed verbatim and never written to disk, `/status` or logs.
-- There is no total request timeout, because a streaming turn can run for many minutes. Warm requests get their own 60-second timeout.
-
-## Development
+## Contributing
 
 ```sh
-cargo test                              # offline test suite against local mocks
-cargo test --test network -- --ignored  # real HTTPS smoke test
+cargo test                              # offline suite against local mocks
+cargo test --test network -- --ignored  # one real HTTPS handshake
 cargo clippy --all-targets && cargo fmt --check
 ```
 
-Contributor notes, including the module map and known traps, are in [AGENTS.md](AGENTS.md). See [CONTRIBUTING.md](CONTRIBUTING.md) to propose a change and [SECURITY.md](SECURITY.md) to report a vulnerability.
+Start with [AGENTS.md](AGENTS.md) for the module map and known traps, then [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
