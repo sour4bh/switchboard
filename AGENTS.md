@@ -8,7 +8,7 @@ A single local Rust daemon (edition 2024, tokio + axum + reqwest) that Claude Co
 other LLM CLIs point at via `ANTHROPIC_BASE_URL`. Loopback reverse proxy — **no TLS
 interception, no MITM**. It does routing, prompt-cache warming, per-session
 observability, and cross-format translation. Replaces a stack of thin proxies; absorbs
-claude-thermos (warming, ported 1:1), CLIProxyAPI (multi-format), claude-swap (multi-account).
+claude-thermos (warming, ported 1:1) and CLIProxyAPI (multi-format).
 
 ## The one invariant
 
@@ -25,9 +25,9 @@ sanctioned rewrite.
 
 | File | Responsibility |
 |---|---|
-| `proxy.rs` | Request pipeline: parse → ingress format → route → header hygiene → observe → send → 429 failover |
+| `proxy.rs` | Request pipeline: parse → ingress format → route → header hygiene → observe → send |
 | `config.rs` | Config/Route/Rule/Glob, fail-fast `load()`, `pick_route` |
-| `state.rs` | Lineage/session state machines, `SummaryAccum`, `AppState` (sessions + pool mutexes) |
+| `state.rs` | Lineage/session state machines, `SummaryAccum`, `AppState` (sessions mutex) |
 | `warmer.rs` | Thermos-parity warm decision + dispatch |
 | `usage.rs` | Incremental usage parser (SSE or JSON, auto-detect) |
 | `tee.rs` | Drop-safe streaming tee; take-once finalizer |
@@ -35,11 +35,9 @@ sanctioned rewrite.
 | `flush.rs` / `stats.rs` | Dirty-summary flush + idle retirement; `stats` table and `/status` |
 | `ir.rs` + `format/` | Neutral IR and the 3 wire-format adapters (2N adapters, not N²) |
 | `translate.rs` | Crossing pipeline + `TranslatingBody` |
-| `auth/` | `store` (credentials), `pool` (accounts), `quota`, `oauth` (**parked**, see below) |
-| `refresher.rs` | Renews `Login`-origin credentials (inert today) |
 
-**Locking discipline:** `parking_lot::Mutex`, guard **never** held across `.await`, no
-nesting of the sessions and pool locks. Serialization and channel sends happen outside.
+**Locking discipline:** `parking_lot::Mutex`, guard **never** held across `.await`.
+Serialization and channel sends happen outside.
 
 ## Traps that have already cost real time
 
@@ -50,10 +48,6 @@ Read these before touching the relevant area — each was a live bug, not a hypo
   `https://` upstream fails with "error sending request". 197 tests passed while the binary
   could not open a TLS connection to anything. `default-features = false` is still
   load-bearing (drops gzip/brotli auto-decompression, which would corrupt the tee).
-- **`security find-generic-password` needs `-a`.** Several keychain items share the service
-  name `Claude Code-credentials` (one per unix account). Without `-a` you get an arbitrary
-  one, possibly a long-expired one. `store.rs` reads each candidate and
-  keeps the longest-lived. Subscription access tokens last only ~5h.
 - **`ChatRequest.passthrough` must be cleared when crossing formats.** Renderers replay it
   verbatim; on a crossing render that ships the source provider's private fields into the
   target, which 400s (Anthropic rejects Codex's `store`, OpenAI rejects `container`).
@@ -83,22 +77,6 @@ against the real API:
   prefix vs 1.25× saved).
 
 `tests/network.rs` is `#[ignore]`d; run it with `cargo test --test network -- --ignored`.
-
-## Managed auth is PARKED — use `auth = "passthrough"`
-
-`switchboard login` does **not** work. The authorize step is rejected ("Invalid request
-format") and the contract was never established. `auth/oauth.rs` and `refresher.rs` are kept
-but inert and marked unverified.
-
-Reviving it means reverse-engineering an undocumented contract out of a compiled binary:
-fragile, and of dubious standing. **If multi-subscription switching is revisited, use
-claude-swap's approach instead** — never act as an OAuth client; swap which stored
-credential the official CLI reads and let it authenticate itself. The account pool (quota
-windows, thresholds, strategies, hysteresis) drives that unchanged.
-
-`Credential.origin` gates this mechanically: only `Login` origin is ever refreshed, because
-an `Imported` credential shares its refresh token with the CLI it came from. An absent
-`origin` on disk decodes to `Imported` — provenance-unknown must not be refreshed.
 
 ## Relationship to `proxyai`
 

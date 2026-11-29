@@ -10,10 +10,7 @@ use http::header::{ACCEPT_ENCODING, CONNECTION, CONTENT_TYPE, HeaderMap};
 use http::{HeaderValue, StatusCode, Uri};
 use serde_json::Value;
 
-use crate::auth::pool::NoAccount;
-use crate::auth::quota;
-use crate::auth::store::Provider;
-use crate::config::{AuthMode, WireFormat};
+use crate::config::WireFormat;
 use crate::eventlog::Event;
 use crate::lineage::{LineageId, extract_session_id};
 use crate::state::{AppState, unix_now};
@@ -210,97 +207,13 @@ async fn proxy_handler(State(app): State<AppState>, req: Request) -> Response {
         }
     }
 
-    // Managed routes swap the client's credential for one switchboard owns, and
-    // may retry on a different account if this one is rate-limited.
-    let session_for_pool = observed.as_ref().map(|(sid, _)| sid.clone());
-    let mut account: Option<String> = None;
-    if let AuthMode::Managed { provider } = route.auth {
-        match select_account(
-            &app,
-            provider,
-            session_for_pool.as_deref(),
-            &mut req_headers,
-        ) {
-            Ok(label) => account = Some(label),
-            Err(response) => {
-                // No usable account: fail the request rather than fall back to the
-                // client's own credential, which would silently bill the wrong
-                // subscription.
-                if let Some((sid, lineage)) = &observed {
-                    app.observe_response(sid, lineage, unix_now());
-                }
-                return *response;
-            }
-        }
-    }
-
-    let mut sent = app
+    let sent = app
         .http()
         .request(parts.method.clone(), &url)
-        .headers(req_headers.clone())
-        .body(out_body.clone())
+        .headers(req_headers)
+        .body(out_body)
         .send()
         .await;
-
-    // One failover attempt on a rate-limited managed account. This is the single
-    // sanctioned POST retry: a 429 means the upstream did no work, so replaying
-    // cannot double-execute anything.
-    if let (AuthMode::Managed { provider }, Some(failed)) = (route.auth, account.clone())
-        && let Ok(resp) = &sent
-        && is_account_rate_limited(resp.status())
-    {
-        let retry_at = quota::retry_at(resp.headers(), unix_now());
-        app.lock_pool().mark_exhausted(&failed, retry_at);
-        if let Some(next) = failover_account(
-            &app,
-            provider,
-            session_for_pool.as_deref(),
-            &failed,
-            &mut req_headers,
-        ) {
-            tracing::info!(
-                from = failed,
-                to = next,
-                status = resp.status().as_u16(),
-                "account rate-limited; retrying on another account"
-            );
-            if let Some((sid, lineage)) = &observed {
-                app.emit(
-                    sid,
-                    lineage,
-                    Event::AccountSwitched {
-                        from: failed,
-                        to: next.clone(),
-                        reason: "rate_limited".to_string(),
-                    },
-                );
-            }
-            account = Some(next.clone());
-            sent = app
-                .http()
-                .request(parts.method.clone(), &url)
-                .headers(req_headers)
-                .body(out_body)
-                .send()
-                .await;
-            // If the retry is limited too, mark that account as well —
-            // otherwise it stays "usable" and every later request pays
-            // another upstream round trip to rediscover the limit.
-            if let Ok(retry_resp) = &sent
-                && is_account_rate_limited(retry_resp.status())
-            {
-                let until = quota::retry_at(retry_resp.headers(), unix_now());
-                app.lock_pool().mark_exhausted(&next, until);
-            }
-        }
-    }
-
-    // Learn this account's remaining capacity from whatever the upstream said.
-    if let (Some(label), Ok(resp)) = (&account, &sent)
-        && let Some(quota) = quota::from_headers(resp.headers())
-    {
-        app.lock_pool().update_quota(label, quota);
-    }
 
     match sent {
         Ok(resp) => {
@@ -375,7 +288,7 @@ fn observed_response(
     // An error status carries no usage, so without this the turn would be
     // indistinguishable from a successful usage-less one. Record it explicitly:
     // rate limits (429) and overloads (529) are exactly what one needs to see when
-    // a session stalls, and account failover keys off them.
+    // a session stalls.
     if !status.is_success() {
         app.emit(
             &session_id,
@@ -455,86 +368,6 @@ fn translated_response(
         },
     );
     response
-}
-
-/// Whether this response means *this account* is out of quota, so the request can
-/// be safely replayed on another one (a rate-limited request consumed nothing).
-///
-/// Deliberately 429 only. A 529 is the API reporting global overload, not an
-/// account limit: failing over cannot help, and marking accounts spent for the
-/// backoff window would take switchboard offline over a transient upstream blip.
-/// 529 is passed through so the client's own retry logic handles it.
-fn is_account_rate_limited(status: StatusCode) -> bool {
-    status == StatusCode::TOO_MANY_REQUESTS
-}
-
-/// Pick a managed account and write its credential into `headers`, replacing the
-/// client's. On failure returns the response to send instead.
-fn select_account(
-    app: &AppState,
-    provider: Provider,
-    session_id: Option<&str>,
-    headers: &mut HeaderMap,
-) -> Result<String, Box<Response>> {
-    let mut pool = app.lock_pool();
-    match pool.select(provider, session_id, unix_now()) {
-        Ok(account) => {
-            account.credential.apply_to(headers);
-            Ok(account.label.clone())
-        }
-        Err(NoAccount::NoneConfigured) => Err(Box::new(error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!(
-                "route uses auth = \"managed\" but no {} account is configured; \
-                 run `switchboard accounts import` or `accounts add`",
-                provider.as_str()
-            ),
-        ))),
-        Err(NoAccount::AllUnusable) => {
-            // Surface a 429 so the client's own backoff applies, and say when the
-            // soonest account frees up.
-            let soonest = pool
-                .accounts()
-                .iter()
-                .filter(|a| a.credential.provider == provider)
-                .filter_map(|a| a.exhausted_until)
-                .fold(None, |acc: Option<f64>, u| {
-                    Some(acc.map_or(u, |a: f64| a.min(u)))
-                });
-            let wait = soonest
-                .map(|until| (until - unix_now()).max(0.0).ceil() as u64)
-                .unwrap_or(0);
-            let mut response = error_response(
-                StatusCode::TOO_MANY_REQUESTS,
-                &format!(
-                    "every {} account is rate-limited or expired",
-                    provider.as_str()
-                ),
-            );
-            if wait > 0
-                && let Ok(v) = HeaderValue::from_str(&wait.to_string())
-            {
-                response.headers_mut().insert("retry-after", v);
-            }
-            Err(Box::new(response))
-        }
-    }
-}
-
-/// Swap in a different account's credential after `failed` was rate-limited.
-fn failover_account(
-    app: &AppState,
-    provider: Provider,
-    session_id: Option<&str>,
-    failed: &str,
-    headers: &mut HeaderMap,
-) -> Option<String> {
-    let mut pool = app.lock_pool();
-    let account = pool
-        .failover(provider, session_id, failed, unix_now())
-        .ok()?;
-    account.credential.apply_to(headers);
-    Some(account.label.clone())
 }
 
 /// Provider-scoped request headers, stripped when a request crosses formats.

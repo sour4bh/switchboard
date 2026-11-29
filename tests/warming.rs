@@ -87,7 +87,6 @@ async fn warm_request_is_shaped_and_sent_direct_with_replayed_headers() {
 
     let job = WarmJob {
         lineage: switchboard::lineage::LineageId::empty(),
-        auth: switchboard::config::AuthMode::Passthrough,
         body: json!({
             "model": "claude-sonnet-5",
             "max_tokens": 1,
@@ -236,7 +235,6 @@ async fn spawn_switchboard_warm(upstream: SocketAddr) -> Sb {
             dir: logs.clone(),
             ..Default::default()
         },
-        ..Default::default()
     };
     let (writer, _join) = spawn_event_writer(logs.clone());
     let app = AppState::new(cfg, writer.clone()).unwrap();

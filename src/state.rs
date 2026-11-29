@@ -8,8 +8,6 @@ use http::HeaderMap;
 use parking_lot::{Mutex, MutexGuard};
 use serde_json::Value;
 
-use crate::auth::pool::AccountPool;
-use crate::auth::store;
 use crate::config::Config;
 use crate::eventlog::{Event, EventRecord, EventWriterHandle, SummaryJson, read_summary};
 use crate::lineage::LineageId;
@@ -319,10 +317,6 @@ struct Inner {
     route_hits: HashMap<String, AtomicU64>,
     writer: EventWriterHandle,
     started_at: SystemTime,
-    /// Managed credentials. Behind its own lock so account selection never
-    /// contends with session bookkeeping; same discipline as `sessions` — the
-    /// guard must not be held across an `.await`.
-    pool: Mutex<AccountPool>,
 }
 
 impl AppState {
@@ -337,10 +331,6 @@ impl AppState {
             .keys()
             .map(|k| (k.clone(), AtomicU64::new(0)))
             .collect();
-        // Credentials are loaded once at startup; `switchboard accounts` writes
-        // the files, and a restart picks them up.
-        let credentials = store::load_all(&cfg.accounts.dir);
-        let pool = AccountPool::new(credentials, cfg.accounts.pool);
         Ok(AppState(Arc::new(Inner {
             cfg,
             http,
@@ -348,7 +338,6 @@ impl AppState {
             route_hits,
             writer,
             started_at: SystemTime::now(),
-            pool: Mutex::new(pool),
         })))
     }
 
@@ -358,11 +347,6 @@ impl AppState {
 
     pub fn http(&self) -> &reqwest::Client {
         &self.0.http
-    }
-
-    /// Lock the account pool. Never hold the guard across an `.await`.
-    pub fn lock_pool(&self) -> MutexGuard<'_, AccountPool> {
-        self.0.pool.lock()
     }
 
     pub fn writer(&self) -> &EventWriterHandle {
