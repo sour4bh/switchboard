@@ -2,7 +2,7 @@
 name = "switchboard"
 version = "0.1.0"
 edition = "2024"
-description = "Unified local LLM gateway: routing, prompt-cache warming, observability, multi-account for Claude Code and OpenAI-compatible harnesses."
+description = "Unified local LLM gateway: routing, prompt-cache warming and observability for Claude Code and OpenAI-compatible harnesses."
 license = "MIT"
 
 [dependencies]
@@ -25,10 +25,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 sha2 = "0.10"
 hex = "0.4"
-# Both are already in the dependency graph via reqwest/rustls, so declaring them
-# direct adds no compilation. Needed for PKCE: a random verifier, base64url-encoded.
-base64 = "0.22"
-getrandom = "0.4"
 futures = "0.3"
 bytes = "1"
 http = "1"

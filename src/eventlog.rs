@@ -42,13 +42,6 @@ pub enum Event {
         cycle: u32,
     },
     ResumeDetected,
-    /// A managed route moved this session to a different account (rate limit).
-    /// The cached prefix on the old account is lost, so this is worth seeing.
-    AccountSwitched {
-        from: String,
-        to: String,
-        reason: String,
-    },
     /// Daemon extension: an upstream request failed before or without usage
     /// (send error, or a stream that errored/aborted). Never emitted by thermos,
     /// which relied on mitmproxy always pairing request/response hooks.

@@ -4,7 +4,7 @@ use http::HeaderValue;
 use http::header::{ACCEPT_ENCODING, HeaderMap};
 use serde_json::Value;
 
-use crate::config::{AuthMode, Config};
+use crate::config::Config;
 use crate::eventlog::Event;
 use crate::lineage::LineageId;
 use crate::state::{AppState, Episode, SessionState, unix_now};
@@ -37,10 +37,6 @@ pub fn build_warm_request(body: &Value) -> Value {
 /// and dispatched outside it.
 pub struct WarmJob {
     pub lineage: LineageId,
-    /// How this route authenticates. On a managed route the stored request
-    /// headers hold the *client's* credential, not the one actually forwarded,
-    /// so the warm must resolve the session's pinned account instead.
-    pub auth: AuthMode,
     pub body: Value,
     pub headers: HeaderMap,
     pub base_url: String,
@@ -64,7 +60,6 @@ pub(crate) struct WarmJobMeta {
     pub lineage: LineageId,
     pub base_url: String,
     pub cycle: u32,
-    pub auth: AuthMode,
 }
 
 fn reset(episode: &mut Episode) {
@@ -102,8 +97,8 @@ pub(crate) fn evaluate(
     };
 
     // Warming is per-route: only warm-enabled routes participate at all.
-    let (base_url, auth) = match cfg.routes.get(&main_route) {
-        Some(r) if r.warm => (r.base_url.clone(), r.auth),
+    let base_url = match cfg.routes.get(&main_route) {
+        Some(r) if r.warm => r.base_url.clone(),
         _ => return Decision::Nothing,
     };
 
@@ -163,7 +158,6 @@ pub(crate) fn evaluate(
         lineage: main_id,
         base_url,
         cycle: episode.warm_count + 1,
-        auth,
     })
 }
 
@@ -203,7 +197,6 @@ async fn tick(app: &AppState) {
                     };
                     Action::Warm(Box::new(WarmJob {
                         lineage: meta.lineage,
-                        auth: meta.auth,
                         body: build_warm_request(body),
                         headers: main.auth_headers.clone(),
                         base_url: meta.base_url,
@@ -221,30 +214,7 @@ async fn tick(app: &AppState) {
         match action {
             Action::Resume { lineage } => app.emit(&sid, &lineage, Event::ResumeDetected),
             Action::Cap { lineage, cycle } => app.emit(&sid, &lineage, Event::CapReached { cycle }),
-            Action::Warm(mut job) => {
-                if let AuthMode::Managed { provider } = job.auth {
-                    // The warm must hit the same account the session is pinned to,
-                    // or it warms a cache the next real turn will not read.
-                    let resolved = {
-                        let mut pool = app.lock_pool();
-                        pool.select(provider, Some(&sid), unix_now())
-                            .map(|acc| {
-                                acc.credential.apply_to(&mut job.headers);
-                            })
-                            .is_ok()
-                    };
-                    if !resolved {
-                        // No usable account: skip this warm and let the episode
-                        // retry rather than sending an unauthenticated request.
-                        let mut sessions = app.lock_sessions();
-                        if let Some(entry) = sessions.get_mut(&sid) {
-                            entry.episode.in_progress = false;
-                        }
-                        continue;
-                    }
-                }
-                run_warm(app, &sid, *job).await
-            }
+            Action::Warm(job) => run_warm(app, &sid, *job).await,
         }
     }
 }
@@ -425,7 +395,6 @@ mod tests {
                 lineage: main_id(),
                 base_url: "https://api.anthropic.com".to_string(),
                 cycle: 1,
-                auth: AuthMode::Passthrough,
             })
         );
         assert!(ep.in_progress);

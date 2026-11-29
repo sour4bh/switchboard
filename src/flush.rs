@@ -10,9 +10,6 @@ fn apply(app: &AppState, actions: Vec<FlushAction>) {
     for action in actions {
         if let Some(main) = &action.end {
             app.emit(&action.session_id, main, Event::SessionEnd);
-            // A retired session will never send again, so drop its account pin —
-            // otherwise the pool's pin map grows for the daemon's whole lifetime.
-            app.lock_pool().unpin(&action.session_id);
         }
         app.writer()
             .write_summary(action.session_id, action.summary_json);

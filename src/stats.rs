@@ -15,32 +15,7 @@ pub struct StatusSnapshot {
     pub listen: String,
     pub routes: BTreeMap<String, RouteStatus>,
     pub sessions: Vec<SessionStatus>,
-    /// Managed accounts with their learned quota. Never includes secrets.
-    pub accounts: Vec<AccountStatus>,
     pub totals: Totals,
-}
-
-/// One managed account's live state — the `cswap list` equivalent.
-#[derive(Debug, Serialize)]
-pub struct AccountStatus {
-    pub provider: String,
-    pub account: String,
-    pub subscription: Option<String>,
-    /// Fraction of the tightest known window consumed, 0.0–1.0.
-    pub utilization: f64,
-    pub five_hour: Option<WindowStatus>,
-    pub seven_day: Option<WindowStatus>,
-    /// Seconds until this account is usable again; absent when it is usable now.
-    pub rate_limited_for_sec: Option<f64>,
-    pub credential_expired: bool,
-    /// Sessions currently pinned to this account.
-    pub pinned_sessions: usize,
-}
-
-#[derive(Debug, Serialize)]
-pub struct WindowStatus {
-    pub utilization: f64,
-    pub resets_in_sec: f64,
 }
 
 #[derive(Debug, Serialize)]
@@ -92,35 +67,6 @@ pub fn status_snapshot(app: &AppState) -> StatusSnapshot {
 
     let now = unix_now();
 
-    // Accounts first, so the sessions lock is never held while the pool lock is.
-    // Two locks in one scope invites a deadlock the moment either side changes.
-    let accounts = {
-        let pool = app.lock_pool();
-        let window = |w: Option<crate::auth::pool::Window>| {
-            w.map(|w| WindowStatus {
-                utilization: round2(w.utilization),
-                resets_in_sec: round1((w.resets_at - now).max(0.0)),
-            })
-        };
-        pool.accounts()
-            .iter()
-            .map(|a| AccountStatus {
-                provider: a.credential.provider.as_str().to_string(),
-                account: a.label.clone(),
-                subscription: a.credential.subscription.clone(),
-                utilization: round2(a.quota.utilization(now)),
-                five_hour: window(a.quota.five_hour),
-                seven_day: window(a.quota.seven_day),
-                rate_limited_for_sec: a
-                    .exhausted_until
-                    .filter(|until| *until > now)
-                    .map(|until| round1(until - now)),
-                credential_expired: a.credential.is_expired(now),
-                pinned_sessions: pool.pinned_count(&a.label),
-            })
-            .collect::<Vec<_>>()
-    };
-
     let mut sessions = Vec::new();
     let mut totals = Totals {
         sessions_live: 0,
@@ -158,13 +104,8 @@ pub fn status_snapshot(app: &AppState) -> StatusSnapshot {
         listen: cfg.listen.to_string(),
         routes,
         sessions,
-        accounts,
         totals,
     }
-}
-
-fn round2(x: f64) -> f64 {
-    (x * 100.0).round() / 100.0
 }
 
 // ---- `switchboard stats` CLI ------------------------------------------------

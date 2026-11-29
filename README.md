@@ -27,7 +27,6 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:4141 claude
 - **Streaming passthrough.** SSE streams through as it arrives. Usage is read from a tee, never by buffering the body.
 - **Cross-format translation.** `/v1/messages`, `/v1/chat/completions` and `/v1/responses` clients can each reach an upstream that speaks any of the three. Claude Code can drive an OpenAI-compatible provider, and Codex or any OpenAI-shaped tool can drive an Anthropic one.
 - **Model aliases.** Map a model name per route, for example `claude-sonnet-5` to `gpt-5`. This is the only rewrite switchboard makes to a same-format request.
-- **Account pool (experimental).** Per-session account affinity, passive quota tracking and 429 failover across several credentials. See [Multiple subscriptions](#multiple-subscriptions) for what works today.
 - **Loopback only.** switchboard refuses to listen on a non-loopback address, and credentials never reach the logs or `/status`.
 
 ## Quick start
@@ -96,7 +95,7 @@ Crossing formats can't keep what the target format has no way to say:
 | Any other top-level field the target format doesn't define | The target provider rejects unknown fields with a `400`, so they are dropped. On a same-format round trip they are preserved exactly |
 | Provider auth and version headers (`x-api-key`, `anthropic-*`, `openai-*`) | Stripped so one provider's credential never reaches another; `authorization: Bearer` is kept as the cross-provider channel |
 
-A crossing request also needs a credential the target accepts. Pass one yourself with `authorization: Bearer`, or use a managed route (see [Multiple subscriptions](#multiple-subscriptions)).
+A crossing request also needs a credential the target accepts. switchboard forwards the client's own credential, so pass one the target accepts with `authorization: Bearer`.
 
 ## Configuration reference
 
@@ -109,8 +108,6 @@ listen = "127.0.0.1:4141"          # loopback only
 base_url = "https://api.anthropic.com"
 format = "anthropic"                # anthropic | openai.chat | openai.responses
 warm = true                         # cache warming (Anthropic format only)
-# auth = "passthrough" (default) forwards the client's own credential.
-# auth = "managed" strips it and injects one from the account pool instead.
 
 [routes.other]
 base_url = "http://localhost:3000"
@@ -140,12 +137,6 @@ poll_interval_sec = 5
 dir = "~/.switchboard/logs"
 summary_flush_interval_sec = 15
 session_idle_timeout_sec = 1800
-
-[accounts]                          # only used by auth = "managed" routes
-dir = "~/.switchboard/auth"
-strategy = "best"                   # best | next-available | consume-first
-threshold = 0.9                     # utilization at which new sessions move on
-margin = 0.1                        # hysteresis, so accounts don't ping-pong
 ```
 
 `switchboard serve` flags: `--config <path>`, `--listen <addr>` (loopback only), `--no-warm`.
@@ -172,39 +163,6 @@ Savings in `summary.json` and `switchboard stats` are reported in base-input-tok
 ```
 dollars ≈ net_savings × (input token price)
 ```
-
-## Multiple subscriptions
-
-> **Status: managed auth is not usable today.** Use the default `auth = "passthrough"`, where the client authenticates itself and switchboard only forwards. Routing, warming, observability and translation all work on passthrough.
-
-The account pool is built and tested against mocks. Add a credential per account, then mark a route `auth = "managed"`:
-
-```sh
-switchboard accounts add anthropic ci --stdin    # a raw API key, read from stdin
-switchboard accounts import claude-code work     # copy from Claude Code's store
-switchboard accounts import codex codex          # copy from ~/.codex/auth.json
-switchboard accounts list
-switchboard accounts remove anthropic ci
-```
-
-Credentials are stored one file per account under `~/.switchboard/auth` with mode `0600`. They are never logged, never written to the event log and never included in `/status`.
-
-How accounts are chosen:
-
-- **A session pins to one account.** Prompt cache is per account, so moving a live session would throw away its cached prefix. A session only moves when its account becomes unusable.
-- **New sessions** go to the account the strategy prefers: most remaining quota (`best`), first in label order (`next-available`), or the soonest-resetting window first (`consume-first`).
-- **Quota is learned passively** from `anthropic-ratelimit-unified-*` response headers. No polling, no extra requests.
-- **A 429 fails over.** The account is marked spent (honoring `retry-after`), the request is replayed once on another account, and an `account_switched` event is logged. A rate-limited request consumed nothing upstream, which is why that one retry is safe.
-- **When every account is spent**, switchboard answers `429` with `retry-after` instead of hammering the upstream.
-
-`switchboard status` reports each account's 5h and 7d utilization, reset times and how many sessions are pinned to it.
-
-### Why managed auth is parked
-
-- **Imported credentials expire within hours and are never renewed.** A subscription access token lasts about 5 hours. switchboard deliberately never refreshes an imported one, because its refresh token is shared with the CLI it came from and rotating it could sign that CLI out.
-- **`switchboard login` fails.** It implements a PKCE flow against the subscription OAuth client, but the authorization step is rejected with "Invalid request format". The code (`src/auth/oauth.rs`, `src/refresher.rs`) stays in place and inert: nothing refreshes unless a `login`-origin credential exists, and none can be created until this works.
-
-Making `login` work would mean reverse-engineering an undocumented, unstable contract from a compiled binary. The approach worth evaluating instead is [claude-swap](https://github.com/realiti4/claude-swap)'s: never act as an OAuth client, and swap which stored credential the official CLI reads so it handles its own authentication and refresh. The account pool here would drive that unchanged.
 
 ## Security notes
 
