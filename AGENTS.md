@@ -1,6 +1,6 @@
-# CLAUDE.md
+# AGENTS.md
 
-Guidance for Claude Code working in this repository.
+Notes for contributors and coding agents working in this repository.
 
 ## What this is
 
@@ -78,28 +78,22 @@ against the real API:
 
 `tests/network.rs` is `#[ignore]`d; run it with `cargo test --test network -- --ignored`.
 
-## Relationship to `proxyai`
+## Translators have fewer live miles than passthrough
 
-proxyai is a TS/Hono NIM proxy in daily use, so **its shapes are production-proven
-and this repo's are not**. It serves `/v1/messages` (Anthropic→NIM), `/v1/chat/completions`
-(passthrough), and `/v1/responses` (Codex→NIM).
+The identity pairs (client and upstream speak the same format) are what has run against
+real providers most. The `openai.chat` and `openai.responses` translators are covered by
+`tests/crossformat.rs` against mocks, but have had far less live use. When an upstream
+already speaks the client's format, configure it as an identity route rather than a
+crossing one, and treat a translator bug report as plausible until a live check says
+otherwise.
 
-Consequence: the `nim` route here is configured `format = "anthropic"` — an **identity
-pair**, forwarding bytes to proxyai, which does the translation it has already proven. Do
-not "fix" this to `openai.chat`; that would re-encode with a far less exercised translator
-and bypass proxyai's limiter, aliases, and 429 handling.
-
-It follows that switchboard's `openai.chat` / `openai.responses` translators have **no
-caller on this machine**. Their only unique path is Codex → real Anthropic, which needs
-managed auth (parked). Do not invest in them without a caller.
-
-switchboard's non-overlapping value is: model routing across upstreams, cache warming,
+switchboard's core value is model routing across upstreams, cache warming, and
 per-session savings accounting.
 
 ## Commands
 
 ```sh
-cargo test                              # 199 tests, all offline
+cargo test                              # all offline, against local mocks
 cargo test --test network -- --ignored  # real HTTPS smoke
 cargo clippy --all-targets && cargo fmt --check
 switchboard serve                       # foreground; ~/.switchboard/config.toml
@@ -107,9 +101,10 @@ switchboard status | stats              # live snapshot | savings table
 ```
 
 Config `~/.switchboard/config.toml`, logs `~/.switchboard/logs/<session>/`, listen
-`127.0.0.1:4141` (loopback enforced).
+`127.0.0.1:4141` (loopback enforced). Keep a way to run Claude Code without switchboard
+(no `ANTHROPIC_BASE_URL`) while you work on it, so a proxy bug never blocks you.
 
 ## Commits
 
-Commit messages must be a **single subject line** — a hook blocks multi-line `-m`. Put the
-reasoning in code comments or the PR body.
+Keep each commit message to a single subject line. Put the reasoning in code comments or
+the pull request description. See [CONTRIBUTING.md](CONTRIBUTING.md) for the rest.

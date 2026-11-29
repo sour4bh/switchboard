@@ -1,0 +1,43 @@
+name: Bug report
+description: Routing, warming, translation or logging doesn't work as documented.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you ran, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options: [Routing, Cache warming, Translation between formats, Logs, status or stats, Other]
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Config
+      description: Your config.toml with keys, tokens and private hostnames removed.
+      render: toml
+  - type: textarea
+    id: events
+    attributes:
+      label: Events or logs
+      description: The relevant lines from events.jsonl or stderr, with credentials removed.
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+    validations:
+      required: true
+  - type: input
+    id: client
+    attributes:
+      label: Client and upstream
+      placeholder: e.g. Claude Code 2.x to api.anthropic.com
+    validations:
+      required: true
