@@ -2,13 +2,14 @@
 
 **Claude Code's prompt cache goes cold while subagents work. switchboard keeps it warm.**
 
-A local Rust proxy you put in front of Claude Code with one environment variable. Compared with running `claude` straight against the API, same-format traffic is unchanged; switchboard adds cache warming, model routing and a per-session log of what each run used.
+A local proxy, written in Rust, that you put in front of Claude Code with one environment variable. Compared with running `claude` straight against the API, same-format traffic is unchanged; switchboard adds cache warming, model routing and a per-session log of what each run used.
 
 [Quick start](#quick-start) · [How it works](#how-it-works) · [Limits](#limits-and-status) · [Privacy](#privacy) · [Configuration](#configuration-reference) · [Contributing](CONTRIBUTING.md)
 
 [![CI](https://github.com/sour4bh/switchboard/actions/workflows/ci.yml/badge.svg)](https://github.com/sour4bh/switchboard/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![Status: alpha](https://img.shields.io/badge/status-alpha-orange.svg)
+[![Written in Rust](https://img.shields.io/badge/written%20in-Rust-orange.svg?logo=rust)](Cargo.toml)
+![Status: alpha](https://img.shields.io/badge/status-alpha-yellow.svg)
 
 ```
 claude ──► switchboard (127.0.0.1:4141) ──► the upstream your rules pick
